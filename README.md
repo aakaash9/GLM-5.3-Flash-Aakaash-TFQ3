@@ -70,4 +70,6 @@ The four generation cases had a median decode rate of **65.6 tokens/s**. All 49 
 
 ## Credits
 
-This recipe adapts Mia’s AI Lab’s GLM DGX Spark launcher and original engine patch stack. Ash Hart and the TensorFold contributors provide the engine and TFQ format. Z.ai provides GLM-5.3-Flash, Dealign contributed the uncensored model work, and Inco AI provides DFlash2. The Aakaash recipe supplies the four-Spark TFQ3 integration and prompt-processing optimisations. [Credits](CREDITS.md) · [Notices](NOTICE.md) · [License](LICENSE) · [Upstream compatibility PR](https://github.com/ashhart/TensorFold/pull/5558)
+Aakaash Jaju (`@aakaash9`) authored this four-Spark recipe and contributed CUDA support for running GLM-5.3-Flash routed TFQ3 checkpoints across two or four GPUs. TensorFold merged that contribution in PR #5558 and shipped it in v1.3.8. This recipe uses Aakaash’s compatibility port and prompt-processing optimisations on its pinned TensorFold build. [Merged PR #5558](https://github.com/ashhart/TensorFold/pull/5558) · [TensorFold v1.3.8 release notes](https://github.com/ashhart/TensorFold/releases/tag/v1.3.8)
+
+Mia’s AI Lab provided the original DGX Spark launcher and engine patches. Ash Hart and the TensorFold contributors developed the engine and TFQ format. Z.ai created GLM-5.3-Flash, Dealign contributed the uncensored model work, and Inco AI provided DFlash2. [Full credits](CREDITS.md) · [Notices](NOTICE.md) · [License](LICENSE)
