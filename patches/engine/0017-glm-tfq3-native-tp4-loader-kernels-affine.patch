@@ -1,0 +1,3422 @@
+diff --git a/build.zig b/build.zig
+index 6a3706cdd..1ea89aba1 100644
+--- a/build.zig
++++ b/build.zig
+@@ -64,6 +64,7 @@ pub fn build(b: *std.Build) void {
+     // -Dgpu: one server for one GPU, nothing else (zig/build/product.zig)
+     if (@import("zig/build/product.zig").requested(b)) |gpu| {
+         @import("zig/build/product.zig").build(b, gpu);
++        @import("zig/build/tfq3_format.zig").wire(b, null);
+         return @import("zig/build/profile.zig").walk(b); // the one server's modules import the registry too
+     }
+     @import("zig/build/qwen35_cache_host.zig").tests(b);
+@@ -277,6 +278,7 @@ pub fn build(b: *std.Build) void {
+     @import("zig/build/dev_tools.zig").wire(b, target);
+     @import("zig/build/profile.zig").wire(b, test_step);
+     @import("zig/build/host_ci.zig").steps(b);
++    @import("zig/build/tfq3_format.zig").wire(b, null);
+     @import("zig/build/test_reads.zig").wire(b); // last: it adds to the steps everything above declared
+ }
+ 
+diff --git a/tools/glm_tfq3_tp/validate.cu b/tools/glm_tfq3_tp/validate.cu
+new file mode 100644
+index 000000000..9456696f9
+--- /dev/null
++++ b/tools/glm_tfq3_tp/validate.cu
+@@ -0,0 +1,19 @@
++// Synthetic numerical TP4 check: production kernels, no model weights, single GPU.
++#include <cuda_runtime.h>
++#include <vector>
++#include <fstream>
++#include <random>
++#include <cstdio>
++#include <cmath>
++#include <stdexcept>
++#include <cstring>
++#include "tfq3_moe.cu"
++static size_t live=0,peak=0;
++#define CK(x) do { auto err=(x); if(err!=cudaSuccess) { fprintf(stderr,"%s: %s\n",#x,cudaGetErrorString(err)); exit(2); }} while(0)
++template<class T> struct Dev {T* p=nullptr; size_t n; Dev(size_t n):n(n) {if(live+n*sizeof(T)>64*1024*1024)throw std::runtime_error("64 MiB GPU allocation limit"); CK(cudaMalloc(&p,n*sizeof(T)));live+=n*sizeof(T);peak=std::max(peak,live);} ~Dev(){cudaFree(p);live-=n*sizeof(T);} void set(const std::vector<T>& v){if(v.size()!=n)throw std::runtime_error("shape"); CK(cudaMemcpy(p,v.data(),n*sizeof(T),cudaMemcpyHostToDevice));} std::vector<T> get(){std::vector<T> v(n);CK(cudaMemcpy(v.data(),p,n*sizeof(T),cudaMemcpyDeviceToHost));return v;} };
++struct Shard {std::vector<uint32_t> w; std::vector<__half> s; std::vector<Tfq3ExpertMeta> m;};
++static Shard cut(const Shard& src,int D,int I,int rank,int world){Shard out;int first=rank*(I/world)/128,nb=(I/world)/128,full=I/128;for(auto m:src.m){auto o=m;int bits=m.b_bits,block=bits*64;auto wc=[&](size_t a,size_t n){out.w.insert(out.w.end(),src.w.begin()+a,src.w.begin()+a+n);};auto sc=[&](size_t a,size_t n){out.s.insert(out.s.end(),src.s.begin()+a,src.s.begin()+a+n);};o.gate_word_off=out.w.size();o.gate_sc_off=out.s.size();wc(m.gate_word_off+first*8*(D/128)*block,nb*8*(D/128)*block);sc(m.gate_sc_off+first*(D/128),nb*(D/128));o.up_word_off=out.w.size();o.up_sc_off=out.s.size();wc(m.up_word_off+first*8*(D/128)*block,nb*8*(D/128)*block);sc(m.up_sc_off+first*(D/128),nb*(D/128));o.down_word_off=out.w.size();o.down_sc_off=out.s.size();for(int strip=0;strip<D/16;strip++)wc(m.down_word_off+(strip*full+first)*block,nb*block);for(int row=0;row<D/128;row++)sc(m.down_sc_off+row*full+first,nb);o.reserved[0]=o.reserved[1]=0;if(first){o.reserved[0]=out.w.size();o.reserved[1]=1;for(int strip=0;strip<D/16;strip++)for(int lane=0;lane<32;lane++){size_t prev=bits==4?((first*2-1)*32+lane)*4+3:(first*bits*2-1)*32+lane;out.w.push_back(src.w[m.down_word_off+strip*full*block+prev]);}}out.m.push_back(o);}return out;}
++static void one(const Tfq3Tables& tables,int D,int I,int rows,int mode,int bitsMode){std::mt19937 rng(20261128+D+I+rows+mode+bitsMode);int E=3,K=2,PS=K+1,OS=K+1;Shard src;for(int e=0;e<E;e++){Tfq3ExpertMeta m{};int bits=bitsMode?bitsMode:3+e;m.b_bits=bits;m.heat_rank=E-e;size_t words=size_t(D)*I*bits/32,sc=size_t(D/128)*(I/128);m.gate_word_off=src.w.size();m.up_word_off=m.gate_word_off+words;m.down_word_off=m.up_word_off+words;m.gate_sc_off=src.s.size();m.up_sc_off=m.gate_sc_off+sc;m.down_sc_off=m.up_sc_off+sc;for(size_t j=0;j<3*words;j++)src.w.push_back(rng());for(size_t j=0;j<3*sc;j++)src.s.push_back(__float2half(0.015f+float(rng()%100)*0.0001f));src.m.push_back(m);}std::vector<__half> xr(rows*D);for(auto &v:xr)v=__float2half((int(rng()%2001)-1000)*0.0005f);std::vector<int32_t> picks(rows*PS,-1);for(int r=0;r<rows;r++)for(int k=0;k<K;k++)picks[r*PS+k]=(r+k)%E;Dev<Tfq3Tables> dt(1);CK(cudaMemcpy(dt.p,&tables,sizeof(tables),cudaMemcpyHostToDevice));Dev<__half> dx(xr.size());dx.set(xr);Dev<int32_t> dp(picks.size());dp.set(picks);std::vector<__half> reference_act;std::vector<float> reference_out,sum(rows*OS*D,0);double diff2=0,norm2=0,maxerr=0;
++for(int pass=0;pass<5;pass++){int world=pass==0?1:4,rank=pass==0?0:pass-1,local=I/world;auto sh=cut(src,D,I,rank,world);Dev<uint32_t> dw(sh.w.size());dw.set(sh.w);Dev<__half> ds(sh.s.size());ds.set(sh.s);Dev<Tfq3ExpertMeta> dm(sh.m.size());dm.set(sh.m);Dev<__half> da(rows*K*local);Dev<float> dy(rows*OS*D);CK(cudaMemset(dy.p,0,dy.n*sizeof(float)));if(mode<2)tf_tfq3_moe_gu_swiglu<<<dim3(local/128,rows*K),256>>>(dw.p,ds.p,dm.p,dt.p,dx.p,dp.p,da.p,D,local,E,K,PS,7.0f,mode,rank*local);else tf_tfq3_moe_gu_softcap<<<dim3(local/128,rows*K),256>>>(dw.p,ds.p,dm.p,dt.p,dx.p,dp.p,da.p,D,local,E,K,PS,7.0f,7.0f,rank*local);CK(cudaGetLastError());tf_tfq3_moe_down<<<dim3(D/128,rows*K),256>>>(dw.p,ds.p,dm.p,dt.p,da.p,dp.p,dy.p,D,local,E,K,PS,OS,1);CK(cudaGetLastError());CK(cudaDeviceSynchronize());auto act=da.get();auto out=dy.get();if(pass==0){reference_act=act;reference_out=out;}else{for(int slot=0;slot<rows*K;slot++)if(memcmp(act.data()+slot*local,reference_act.data()+slot*I+rank*local,local*sizeof(__half)))throw std::runtime_error("rank-local gate/up differs from TP1");for(size_t j=0;j<out.size();j++){if(!std::isfinite(out[j]))throw std::runtime_error("non-finite output");sum[j]+=out[j];}}}
++for(size_t j=0;j<sum.size();j++){double d=double(sum[j])-reference_out[j];diff2+=d*d;norm2+=double(reference_out[j])*reference_out[j];maxerr=std::max(maxerr,std::abs(d));}double rel=sqrt(diff2/std::max(norm2,1e-30));printf("PASS D=%d I=%d rows=%d mode=%d bits=%d GU=exact TP4_relative_L2=%.9g max_abs=%.9g\n",D,I,rows,mode,bitsMode,rel,maxerr);if(rel>2e-6)throw std::runtime_error("TP4 vs TP1 error exceeds tolerance");}
++int main(int argc,char**argv){try{if(argc!=2)return 2;Tfq3Tables tables{};std::ifstream f(argv[1],std::ios::binary);f.read(reinterpret_cast<char*>(&tables),sizeof(tables));if(!f||tables.magic!=0x33565750u)throw std::runtime_error("bad existing test codebook");for(int mode=0;mode<3;mode++){for(int bits=3;bits<=5;bits++)one(tables,256,512,1,mode,bits);one(tables,512,1024,7,mode,0);one(tables,256,2048,32,mode,0);}printf("PASS cases=15 peak_explicit_GPU_bytes=%zu no_model_weights=true\n",peak);}catch(const std::exception&e){fprintf(stderr,"FAIL %s\n",e.what());return 1;}return 0;}
+diff --git a/zig/build/cuda_kernels.zig b/zig/build/cuda_kernels.zig
+index 9e8947a72..8a1c8e040 100644
+--- a/zig/build/cuda_kernels.zig
++++ b/zig/build/cuda_kernels.zig
+@@ -154,6 +154,8 @@ pub const kernels = [_]Kernel{
+     .{ .name = "exl3_linear", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // exl3/linear.cu's device code, tensorfold_exl3_linear_v5
+     .{ .name = "exl3_experts", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // exl3/experts.cu's device code, tensorfold_exl3_experts
+     .{ .name = "exl3_candidate", .flags = &.{ "-O3", "--fmad=false", "--ftz=false" } }, // #806's EXL3 tiles: Dense's candidate
++    .{ .name = "tfq3", .flags = &.{ "-O3", "--use_fast_math" }, .min_sm = 80 },
++    .{ .name = "tfq3_moe", .flags = &.{ "-O3", "--use_fast_math" }, .min_sm = 80 },
+     .{ .name = "glm_vision", .flags = &.{"-O3"} }, // ours: GLM's image tower steps around cuBLASLt (norms, rotary, softmax, merger)
+     .{ .name = "glm_mm", .flags = &.{"-O3"} }, // ours: GLM's bf16 linears on tensor cores, weights tiled at load, row-stable
+     .{ .name = "glm_dflash", .flags = &.{"-O3"} }, // the DFlash2 block drafter
+diff --git a/zig/build/glm_family_host.zig b/zig/build/glm_family_host.zig
+index a5ee6f78a..6990afa6f 100644
+--- a/zig/build/glm_family_host.zig
++++ b/zig/build/glm_family_host.zig
+@@ -5,6 +5,11 @@ pub fn steps(b: *std.Build, cuda: *std.Build.Module, glm: *std.Build.Module, mod
+     // GLM CUDA's startup watcher (named phases, a warning while NCCL init or a load blocks), from cuda.zig's room
+     b.step("test-startup-watch-host", "Blocked startup phase warnings without a driver or communicator").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"startup watcher:"} })).step);
+     const host = b.graph.host;
++    const tfq = b.step("test-glm-tfq3-tp-host", "Small TFQ3 TP cuts and affine reconstruction without devices");
++    tfq.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = glm, .filters = &.{"TFQ3 TP4:"} })).step);
++    tfq.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = cuda, .filters = &.{"TFQ3 TP4:", "CUDA TFQ3:"} })).step);
++    tfq.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mods.core, .filters = &.{"affine Q4/Q8"} })).step);
++
+     const exl3 = b.createModule(.{ .root_source_file = b.path("zig/glm_exl3_prompt_host.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "glm", .module = glm }, .{ .name = "cuda", .module = cuda } } });
+     const exl3_run = b.addRunArtifact(b.addTest(.{ .root_module = exl3, .filters = &.{"GLM EXL3 prompt:"} }));
+     b.step("test-glm-exl3-prompt-host", "Actual EXL3 whole prompt calls, shared-slot ABI and scratch without a GPU").dependOn(&exl3_run.step);
+diff --git a/zig/build/tfq3_format.zig b/zig/build/tfq3_format.zig
+new file mode 100644
+index 000000000..8818c8000
+--- /dev/null
++++ b/zig/build/tfq3_format.zig
+@@ -0,0 +1,47 @@
++//! One std-only `tfq3_format` module (the TFQ3 records) for every build consumer; its file has a single module owner.
++
++const std = @import("std");
++
++/// `test-tfq3-format` under `parent`, then the module for every module the declared steps compile.
++pub fn wire(b: *std.Build, parent: ?*std.Build.Step) void {
++    if (parent) |p| {
++        const tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("zig/src/core/tfq3_format.zig"), .target = b.graph.host }) });
++        const step = b.step("test-tfq3-format", "TFQ3 records: field offsets, sizes and bytes against the copies they replaced");
++        step.dependOn(&b.addRunArtifact(tests).step);
++        p.dependOn(step);
++    }
++    var seen_steps: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
++    var seen_mods: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
++    var per_target: std.StringHashMapUnmanaged(*std.Build.Module) = .empty;
++    var w: Walk = .{ .b = b, .seen_steps = &seen_steps, .seen_mods = &seen_mods, .per_target = &per_target };
++    for (b.top_level_steps.values()) |top| w.step(&top.step);
++}
++
++const Walk = struct {
++    b: *std.Build,
++    seen_steps: *std.AutoHashMapUnmanaged(*std.Build.Step, void),
++    seen_mods: *std.AutoHashMapUnmanaged(*std.Build.Module, void),
++    per_target: *std.StringHashMapUnmanaged(*std.Build.Module),
++
++    fn step(w: *Walk, s: *std.Build.Step) void {
++        if ((w.seen_steps.getOrPut(w.b.allocator, s) catch @panic("OOM")).found_existing) return;
++        if (s.cast(std.Build.Step.Compile)) |compile| w.module(compile.root_module, compile.root_module.resolved_target);
++        for (s.dependencies.items) |dep| w.step(dep);
++    }
++
++    fn module(w: *Walk, m: *std.Build.Module, inherited: ?std.Build.ResolvedTarget) void {
++        if ((w.seen_mods.getOrPut(w.b.allocator, m) catch @panic("OOM")).found_existing) return;
++        const target = m.resolved_target orelse inherited orelse w.b.graph.host;
++        // only TensorFold's own sources see it; the module itself and generated modules do not
++        if (m.root_source_file) |root| if (root == .src_path and !m.import_table.contains("tfq3_format") and !std.mem.endsWith(u8, root.src_path.sub_path, "core/tfq3_format.zig"))
++            m.addImport("tfq3_format", w.format(target));
++        for (m.import_table.values()) |dep| w.module(dep, target);
++    }
++
++    fn format(w: *Walk, target: std.Build.ResolvedTarget) *std.Build.Module {
++        const key = target.result.zigTriple(w.b.allocator) catch @panic("OOM");
++        const slot = w.per_target.getOrPut(w.b.allocator, key) catch @panic("OOM");
++        if (!slot.found_existing) slot.value_ptr.* = w.b.createModule(.{ .root_source_file = w.b.path("zig/src/core/tfq3_format.zig"), .target = target });
++        return slot.value_ptr.*;
++    }
++};
+diff --git a/zig/kernels/cuda/tfq3.cu b/zig/kernels/cuda/tfq3.cu
+new file mode 100644
+index 000000000..8a722d35e
+--- /dev/null
++++ b/zig/kernels/cuda/tfq3.cu
+@@ -0,0 +1,367 @@
++// TensorFold TFQ3 (3/4/5-bit 2D-AffineCoset/half4 + 2D FWHT-128) Dense CUDA Kernels.
++#include "common/qmm_frag.cuh"
++#include "tfq3_common.cuh"
++
++__device__ __forceinline__ void tfq3_stage_b24(__half* dst, __half2 q0a, __half2 q0b, __half2 q1a, __half2 q1b, int2 home) {
++    __half2* p0 = reinterpret_cast<__half2*>(dst + home.y * 24 + home.x);
++    __half2* p1 = reinterpret_cast<__half2*>(dst + (home.y + 8) * 24 + home.x);
++    p0[0] = q0a; p0[1] = q0b; p1[0] = q1a; p1[1] = q1b;
++}
++
++__device__ __forceinline__ void tfq3_load_b_16x16(
++    uint32_t (&b_lo)[2], uint32_t (&b_hi)[2], const __half* __restrict__ tg_b, uint32_t lane
++) {
++    uint32_t g = lane >> 2, t = (lane & 3u) << 1;
++    const __half* b0p = tg_b + g * 24u + t;
++    const __half* b1p = b0p + 8u * 24u;
++    b_lo[0] = *reinterpret_cast<const uint32_t*>(b0p);
++    b_lo[1] = *reinterpret_cast<const uint32_t*>(b0p + 8u);
++    b_hi[0] = *reinterpret_cast<const uint32_t*>(b1p);
++    b_hi[1] = *reinterpret_cast<const uint32_t*>(b1p + 8u);
++}
++
++__device__ __forceinline__ void tfq3_mma_f16_16x16x16_b(
++    float (&b0)[8], const __half* __restrict__ tg_a, int kb,
++    const uint32_t (&b_lo)[2], const uint32_t (&b_hi)[2], uint32_t lane
++) {
++    uint32_t g = lane >> 2, t = (lane & 3u) << 1;
++    const __half* a0p = tg_a + g * 136u + kb * 16 + t;
++    const __half* a1p = a0p + 8u * 136u;
++    const uint32_t a[4] = {
++        *reinterpret_cast<const uint32_t*>(a0p),
++        *reinterpret_cast<const uint32_t*>(a1p),
++        *reinterpret_cast<const uint32_t*>(a0p + 8u),
++        *reinterpret_cast<const uint32_t*>(a1p + 8u),
++    };
++    float d0[4] = {b0[0], b0[1], b0[2], b0[3]};
++    float d1[4] = {b0[4], b0[5], b0[6], b0[7]};
++    qmm_frag::mma_f16_v(d0, a, b_lo);
++    qmm_frag::mma_f16_v(d1, a, b_hi);
++    b0[0] = d0[0]; b0[1] = d0[1]; b0[2] = d0[2]; b0[3] = d0[3];
++    b0[4] = d1[0]; b0[5] = d1[1]; b0[6] = d1[2]; b0[7] = d1[3];
++}
++
++__device__ __forceinline__ void tfq3_mma_f16_16x16x16(
++    float (&b0)[8], const __half* __restrict__ tg_a, int kb, const __half* __restrict__ tg_b, uint32_t lane
++) {
++    uint32_t b_lo[2], b_hi[2];
++    tfq3_load_b_16x16(b_lo, b_hi, tg_b, lane);
++    tfq3_mma_f16_16x16x16_b(b0, tg_a, kb, b_lo, b_hi, lane);
++}
++
++template <uint32_t BITS>
++__device__ __forceinline__ void tfq3_wmma_bc(
++    const uint32_t* __restrict__ w_s, const __half* __restrict__ sc0, uint32_t bc,
++    const Tfq3Tables* __restrict__ T, uint32_t& st, uint32_t lane, int2 home,
++    const __half* __restrict__ tg_a, __half* __restrict__ tg_b_warp, float (&acc)[8]
++) {
++    float b0[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++    __half2 q0a, q0b, q1a, q1b;
++    if constexpr (BITS == 4u) {
++        const uint4* p = reinterpret_cast<const uint4*>(w_s + static_cast<uint64_t>(bc) * 8ull * 32ull);
++        for (uint32_t h = 0u; h < 2u; ++h) {
++            uint4 v = __ldg(&p[h * 32u + lane]);
++            uint32_t uv[4] = {v.x, v.y, v.z, v.w};
++            int kb = static_cast<int>(h * 4u);
++            #pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                tfq3_q8_4b(st, uv[j], T, q0a, q0b, q1a, q1b);
++                tfq3_stage_b24(tg_b_warp, q0a, q0b, q1a, q1b, home);
++                __syncwarp();
++                tfq3_mma_f16_16x16x16(b0, tg_a, kb + j, tg_b_warp, lane);
++            }
++        }
++    } else if constexpr (BITS == 3u) {
++        for (uint32_t h = 0u; h < 2u; ++h) {
++            const uint32_t* p = w_s + (static_cast<uint64_t>(bc) * 6ull + h * 3ull) * 32ull + lane;
++            uint32_t a0 = __ldg(&p[0]), a1 = __ldg(&p[32]), a2 = __ldg(&p[64]);
++            uint32_t mv[4] = {a0 >> 8, ((a0 << 16) | (a1 >> 16)) & 0xFFFFFFu, ((a1 << 8) | (a2 >> 24)) & 0xFFFFFFu, a2 & 0xFFFFFFu};
++            int kb = static_cast<int>(h * 4u);
++            #pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                tfq3_q8_3b(st, mv[j], T, q0a, q0b, q1a, q1b);
++                tfq3_stage_b24(tg_b_warp, q0a, q0b, q1a, q1b, home);
++                __syncwarp();
++                tfq3_mma_f16_16x16x16(b0, tg_a, kb + j, tg_b_warp, lane);
++            }
++        }
++    } else {
++        for (uint32_t h = 0u; h < 2u; ++h) {
++            const uint32_t* p = w_s + (static_cast<uint64_t>(bc) * 10ull + h * 5ull) * 32ull + lane;
++            uint32_t w0 = __ldg(&p[0]), w1 = __ldg(&p[32]), w2 = __ldg(&p[64]), w3 = __ldg(&p[96]), w4 = __ldg(&p[128]);
++            uint32_t hv[4] = {w0 >> 24, (w1 >> 16) & 255u, (w2 >> 8) & 255u, w3 & 255u};
++            uint32_t lv[4] = {(w0 << 8) | (w1 >> 24), (w1 << 16) | (w2 >> 16), (w2 << 24) | (w3 >> 8), w4};
++            int kb = static_cast<int>(h * 4u);
++            #pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                tfq3_q8_5b(st, hv[j], lv[j], T, q0a, q0b, q1a, q1b);
++                tfq3_stage_b24(tg_b_warp, q0a, q0b, q1a, q1b, home);
++                __syncwarp();
++                tfq3_mma_f16_16x16x16(b0, tg_a, kb + j, tg_b_warp, lane);
++            }
++        }
++    }
++    float fsv = __half2float(__ldg(&sc0[bc]));
++    #pragma unroll
++    for (int i = 0; i < 8; ++i) acc[i] = fmaf(b0[i], fsv, acc[i]);
++}
++
++// Split-K=8 BM=16 MMA (4 warps = 64 output rows/CTA, grid=(N/64, 8, ceil(rows/16)), block=128); bit-exact across rows.
++template <uint32_t BITS>
++__device__ void tfq3_wmma_sk8_impl(
++    const uint32_t* __restrict__ W, const __half* __restrict__ scales,
++    const Tfq3Tables* __restrict__ T, const __half* __restrict__ X_rot,
++    float* __restrict__ YR, uint32_t rows, uint32_t n, uint32_t k
++) {
++    uint32_t blk = blockIdx.x, kp = blockIdx.y, m0 = blockIdx.z * 16u, n_bc = k >> 7;
++    if (m0 >= rows) return;
++    uint32_t nb = min(16u, rows - m0);
++    uint32_t chunk = n_bc >> 3, bc0 = kp * chunk, bc1 = bc0 + chunk;
++    uint32_t tid = threadIdx.x, sg = tid >> 5, lane = tid & 31u, strip = blk * 4u + sg;
++    const uint32_t* w_s = W + static_cast<uint64_t>(strip) * n_bc * (BITS * 2u) * 32ull;
++    const __half* sc0 = scales + static_cast<uint64_t>(strip >> 3) * n_bc;
++    uint32_t st = tfq3_init_st<BITS>(w_s, bc0, lane);
++    int2 home = tfq3_frag_home(lane);
++    __shared__ __half sm_a[16 * 136];
++    __shared__ __half sm_b[4][16 * 24];
++    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++    for (uint32_t bc = bc0; bc < bc1; ++bc) {
++        for (uint32_t idx = tid; idx < 256u; idx += 128u) {
++            uint32_t rl = idx >> 4, cl = (idx & 15u) << 3;
++            uint4 v = (rl < nb) ? *reinterpret_cast<const uint4*>(X_rot + static_cast<uint64_t>(m0 + rl) * k + (bc << 7) + cl) : make_uint4(0u, 0u, 0u, 0u);
++            *reinterpret_cast<uint4*>(sm_a + rl * 136u + cl) = v;
++        }
++        __syncthreads();
++        tfq3_wmma_bc<BITS>(w_s, sc0, bc, T, st, lane, home, sm_a, sm_b[sg], acc);
++        __syncthreads();
++    }
++    uint32_t g = lane >> 2, t = (lane & 3u) << 1;
++    uint64_t pbase = static_cast<uint64_t>(kp) * rows * n + blk * 64u + sg * 16u + t;
++    if (g < nb) {
++        float* d0 = YR + pbase + static_cast<uint64_t>(m0 + g) * n;
++        *reinterpret_cast<float2*>(d0) = make_float2(acc[0], acc[1]);
++        *reinterpret_cast<float2*>(d0 + 8u) = make_float2(acc[4], acc[5]);
++    }
++    if (g + 8u < nb) {
++        float* d1 = YR + pbase + static_cast<uint64_t>(m0 + g + 8u) * n;
++        *reinterpret_cast<float2*>(d1) = make_float2(acc[2], acc[3]);
++        *reinterpret_cast<float2*>(d1 + 8u) = make_float2(acc[6], acc[7]);
++    }
++}
++
++// Fused BM=16 MMA + inv-FWHT-128 (8 warps = 128 rows/CTA, grid=(N/128, ceil(rows/16)), block=256) for lm_head/prefill.
++template <uint32_t BITS>
++__device__ void tfq3_wmma_fused_impl(
++    const uint32_t* __restrict__ W, const __half* __restrict__ scales,
++    const Tfq3Tables* __restrict__ T, const __half* __restrict__ X_rot,
++    void* __restrict__ OUT, uint32_t rows, uint32_t k, uint32_t ldo,
++    uint32_t sr_split, uint32_t row_off, uint32_t out_f32
++) {
++    uint32_t rb = blockIdx.x, r0 = rb * 128u, m0 = blockIdx.y * 16u;
++    if (m0 >= rows) return;
++    uint32_t nb = min(16u, rows - m0), n_bc = k >> 7;
++    uint32_t tid = threadIdx.x, sg = tid >> 5, lane = tid & 31u, strip = rb * 8u + sg;
++    const uint32_t* w_s = W + static_cast<uint64_t>(strip) * n_bc * (BITS * 2u) * 32ull;
++    const __half* sc0 = scales + static_cast<uint64_t>(rb) * n_bc;
++    uint32_t st = tfq3_init_st<BITS>(w_s, 0u, lane);
++    int2 home = tfq3_frag_home(lane);
++    __shared__ union {
++        struct { __half a[16 * 136]; __half b[8][16 * 24]; } ab;
++        float f[16 * 128];
++    } sm;
++    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
++    for (uint32_t bc = 0u; bc < n_bc; ++bc) {
++        uint32_t rl = tid >> 4, cl = (tid & 15u) << 3;
++        uint4 v = (rl < nb) ? *reinterpret_cast<const uint4*>(X_rot + static_cast<uint64_t>(m0 + rl) * k + (bc << 7) + cl) : make_uint4(0u, 0u, 0u, 0u);
++        *reinterpret_cast<uint4*>(sm.ab.a + rl * 136u + cl) = v;
++        __syncthreads();
++        tfq3_wmma_bc<BITS>(w_s, sc0, bc, T, st, lane, home, sm.ab.a, sm.ab.b[sg], acc);
++        __syncthreads();
++    }
++    uint32_t g = lane >> 2, t = (lane & 3u) << 1, col = sg * 16u + t;
++    *reinterpret_cast<float2*>(sm.f + g * 128u + col) = make_float2(acc[0], acc[1]);
++    *reinterpret_cast<float2*>(sm.f + g * 128u + col + 8u) = make_float2(acc[4], acc[5]);
++    *reinterpret_cast<float2*>(sm.f + (g + 8u) * 128u + col) = make_float2(acc[2], acc[3]);
++    *reinterpret_cast<float2*>(sm.f + (g + 8u) * 128u + col + 8u) = make_float2(acc[6], acc[7]);
++    __syncthreads();
++    uint32_t sr0 = tfq3_sr0(r0 + row_off, sr_split);
++    for (uint32_t m = sg; m < nb; m += 8u) {
++        const float* ys = sm.f + m * 128u;
++        float4 v = make_float4(ys[lane], ys[lane + 32u], ys[lane + 64u], ys[lane + 96u]);
++        tfq3_fwht128_simd4(v, lane);
++        uint64_t base = static_cast<uint64_t>(m0 + m) * ldo + r0;
++        tfq3_store(OUT, base + lane +  0u, v.x * tfq3_sgn(0x9E3779B9u, sr0 + lane +  0u), out_f32);
++        tfq3_store(OUT, base + lane + 32u, v.y * tfq3_sgn(0x9E3779B9u, sr0 + lane + 32u), out_f32);
++        tfq3_store(OUT, base + lane + 64u, v.z * tfq3_sgn(0x9E3779B9u, sr0 + lane + 64u), out_f32);
++        tfq3_store(OUT, base + lane + 96u, v.w * tfq3_sgn(0x9E3779B9u, sr0 + lane + 96u), out_f32);
++    }
++}
++
++// BM=64, BN=128 Tensor Core prefill + fused inv-FWHT-128 (4x weight reuse, block=256).
++template <uint32_t BITS>
++__device__ void tfq3_wmma_prefill64_impl(
++    const uint32_t* __restrict__ W, const __half* __restrict__ scales,
++    const Tfq3Tables* __restrict__ T, const __half* __restrict__ X_rot,
++    void* __restrict__ OUT, uint32_t rows, uint32_t k, uint32_t ldo,
++    uint32_t sr_split, uint32_t row_off, uint32_t out_f32
++) {
++    uint32_t rb = blockIdx.x, r0 = rb * 128u, m0 = blockIdx.y * 64u;
++    if (m0 >= rows) return;
++    uint32_t nb = min(64u, rows - m0), n_bc = k >> 7;
++    uint32_t tid = threadIdx.x, sg = tid >> 5, lane = tid & 31u, strip = rb * 8u + sg;
++    const uint32_t* w_s = W + static_cast<uint64_t>(strip) * n_bc * (BITS * 2u) * 32ull;
++    const __half* sc0 = scales + static_cast<uint64_t>(rb) * n_bc;
++    uint32_t st = tfq3_init_st<BITS>(w_s, 0u, lane);
++    int2 home = tfq3_frag_home(lane);
++    __shared__ union {
++        struct { __half a[64 * 136]; __half b[8][16 * 24]; } ab;
++        float f[64 * 128];
++    } sm;
++    float acc[4][8];
++    #pragma unroll
++    for (int ms = 0; ms < 4; ++ms) {
++        #pragma unroll
++        for (int i = 0; i < 8; ++i) acc[ms][i] = 0.0f;
++    }
++    for (uint32_t bc = 0u; bc < n_bc; ++bc) {
++        #pragma unroll
++        for (uint32_t u = 0u; u < 4u; ++u) {
++            uint32_t idx = tid + u * 256u, rl = idx >> 4, cl = (idx & 15u) << 3;
++            uint4 v = (rl < nb) ? *reinterpret_cast<const uint4*>(X_rot + static_cast<uint64_t>(m0 + rl) * k + (bc << 7) + cl) : make_uint4(0u, 0u, 0u, 0u);
++            *reinterpret_cast<uint4*>(sm.ab.a + rl * 136u + cl) = v;
++        }
++        __syncthreads();
++        float b0[4][8];
++        #pragma unroll
++        for (int ms = 0; ms < 4; ++ms) {
++            #pragma unroll
++            for (int i = 0; i < 8; ++i) b0[ms][i] = 0.0f;
++        }
++        __half2 q0a, q0b, q1a, q1b;
++        if constexpr (BITS == 4u) {
++            const uint4* p = reinterpret_cast<const uint4*>(w_s + static_cast<uint64_t>(bc) * 8ull * 32ull);
++            for (uint32_t h = 0u; h < 2u; ++h) {
++                uint4 v = __ldg(&p[h * 32u + lane]);
++                uint32_t uv[4] = {v.x, v.y, v.z, v.w};
++                int kb = static_cast<int>(h * 4u);
++                #pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    tfq3_q8_4b(st, uv[j], T, q0a, q0b, q1a, q1b);
++                    tfq3_stage_b24(sm.ab.b[sg], q0a, q0b, q1a, q1b, home);
++                    __syncwarp();
++                    uint32_t b_lo[2], b_hi[2];
++                    tfq3_load_b_16x16(b_lo, b_hi, sm.ab.b[sg], lane);
++                    #pragma unroll
++                    for (int ms = 0; ms < 4; ++ms) if (ms * 16u < nb) tfq3_mma_f16_16x16x16_b(b0[ms], sm.ab.a + ms * 16u * 136u, kb + j, b_lo, b_hi, lane);
++                }
++            }
++        } else if constexpr (BITS == 3u) {
++            for (uint32_t h = 0u; h < 2u; ++h) {
++                const uint32_t* p = w_s + (static_cast<uint64_t>(bc) * 6ull + h * 3ull) * 32ull + lane;
++                uint32_t a0 = __ldg(&p[0]), a1 = __ldg(&p[32]), a2 = __ldg(&p[64]);
++                uint32_t mv[4] = {a0 >> 8, ((a0 << 16) | (a1 >> 16)) & 0xFFFFFFu, ((a1 << 8) | (a2 >> 24)) & 0xFFFFFFu, a2 & 0xFFFFFFu};
++                int kb = static_cast<int>(h * 4u);
++                #pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    tfq3_q8_3b(st, mv[j], T, q0a, q0b, q1a, q1b);
++                    tfq3_stage_b24(sm.ab.b[sg], q0a, q0b, q1a, q1b, home);
++                    __syncwarp();
++                    uint32_t b_lo[2], b_hi[2];
++                    tfq3_load_b_16x16(b_lo, b_hi, sm.ab.b[sg], lane);
++                    #pragma unroll
++                    for (int ms = 0; ms < 4; ++ms) if (ms * 16u < nb) tfq3_mma_f16_16x16x16_b(b0[ms], sm.ab.a + ms * 16u * 136u, kb + j, b_lo, b_hi, lane);
++                }
++            }
++        } else {
++            for (uint32_t h = 0u; h < 2u; ++h) {
++                const uint32_t* p = w_s + (static_cast<uint64_t>(bc) * 10ull + h * 5ull) * 32ull + lane;
++                uint32_t w0 = __ldg(&p[0]), w1 = __ldg(&p[32]), w2 = __ldg(&p[64]), w3 = __ldg(&p[96]), w4 = __ldg(&p[128]);
++                uint32_t hv[4] = {w0 >> 24, (w1 >> 16) & 255u, (w2 >> 8) & 255u, w3 & 255u};
++                uint32_t lv[4] = {(w0 << 8) | (w1 >> 24), (w1 << 16) | (w2 >> 16), (w2 << 24) | (w3 >> 8), w4};
++                int kb = static_cast<int>(h * 4u);
++                #pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    tfq3_q8_5b(st, hv[j], lv[j], T, q0a, q0b, q1a, q1b);
++                    tfq3_stage_b24(sm.ab.b[sg], q0a, q0b, q1a, q1b, home);
++                    __syncwarp();
++                    uint32_t b_lo[2], b_hi[2];
++                    tfq3_load_b_16x16(b_lo, b_hi, sm.ab.b[sg], lane);
++                    #pragma unroll
++                    for (int ms = 0; ms < 4; ++ms) if (ms * 16u < nb) tfq3_mma_f16_16x16x16_b(b0[ms], sm.ab.a + ms * 16u * 136u, kb + j, b_lo, b_hi, lane);
++                }
++            }
++        }
++        float fsv = __half2float(__ldg(&sc0[bc]));
++        #pragma unroll
++        for (int ms = 0; ms < 4; ++ms) {
++            #pragma unroll
++            for (int i = 0; i < 8; ++i) acc[ms][i] = fmaf(b0[ms][i], fsv, acc[ms][i]);
++        }
++        __syncthreads();
++    }
++    uint32_t g = lane >> 2, t = (lane & 3u) << 1, col = sg * 16u + t;
++    #pragma unroll
++    for (int ms = 0; ms < 4; ++ms) {
++        uint32_t rm = static_cast<uint32_t>(ms) * 16u;
++        *reinterpret_cast<float2*>(sm.f + (rm + g) * 128u + col) = make_float2(acc[ms][0], acc[ms][1]);
++        *reinterpret_cast<float2*>(sm.f + (rm + g) * 128u + col + 8u) = make_float2(acc[ms][4], acc[ms][5]);
++        *reinterpret_cast<float2*>(sm.f + (rm + g + 8u) * 128u + col) = make_float2(acc[ms][2], acc[ms][3]);
++        *reinterpret_cast<float2*>(sm.f + (rm + g + 8u) * 128u + col + 8u) = make_float2(acc[ms][6], acc[ms][7]);
++    }
++    __syncthreads();
++    uint32_t sr0 = tfq3_sr0(r0 + row_off, sr_split);
++    for (uint32_t m = sg; m < nb; m += 8u) {
++        const float* ys = sm.f + m * 128u;
++        float4 v = make_float4(ys[lane], ys[lane + 32u], ys[lane + 64u], ys[lane + 96u]);
++        tfq3_fwht128_simd4(v, lane);
++        uint64_t base = static_cast<uint64_t>(m0 + m) * ldo + r0;
++        tfq3_store(OUT, base + lane +  0u, v.x * tfq3_sgn(0x9E3779B9u, sr0 + lane +  0u), out_f32);
++        tfq3_store(OUT, base + lane + 32u, v.y * tfq3_sgn(0x9E3779B9u, sr0 + lane + 32u), out_f32);
++        tfq3_store(OUT, base + lane + 64u, v.z * tfq3_sgn(0x9E3779B9u, sr0 + lane + 64u), out_f32);
++        tfq3_store(OUT, base + lane + 96u, v.w * tfq3_sgn(0x9E3779B9u, sr0 + lane + 96u), out_f32);
++    }
++}
++
++extern "C" {
++
++__global__ void tf_tfq3_fwht_x(const __nv_bfloat16* __restrict__ x, __half* __restrict__ x_rot, uint32_t k, uint32_t ldx) {
++    uint32_t bc = blockIdx.x, r = blockIdx.y, c0 = bc * 128u, lane = threadIdx.x;
++    const __nv_bfloat16* src = x + static_cast<uint64_t>(r) * ldx + c0;
++    float4 v = make_float4(
++        __bfloat162float(src[lane +  0u]) * tfq3_sgn(0x12345678u, c0 + lane +  0u),
++        __bfloat162float(src[lane + 32u]) * tfq3_sgn(0x12345678u, c0 + lane + 32u),
++        __bfloat162float(src[lane + 64u]) * tfq3_sgn(0x12345678u, c0 + lane + 64u),
++        __bfloat162float(src[lane + 96u]) * tfq3_sgn(0x12345678u, c0 + lane + 96u));
++    tfq3_fwht128_simd4(v, lane);
++    __half* dst = x_rot + static_cast<uint64_t>(r) * k + c0;
++    dst[lane +  0u] = __float2half(v.x); dst[lane + 32u] = __float2half(v.y);
++    dst[lane + 64u] = __float2half(v.z); dst[lane + 96u] = __float2half(v.w);
++}
++
++__global__ void tf_tfq3_fwht_y(const float* __restrict__ yr, void* __restrict__ out, uint32_t rows, uint32_t n, uint32_t ldo, uint32_t sr_split, uint32_t row_off, uint32_t ksplit, uint32_t out_f32) {
++    uint32_t br = blockIdx.x, r = blockIdx.y, r0 = br * 128u, lane = threadIdx.x;
++    uint64_t plane = static_cast<uint64_t>(rows) * n, off = static_cast<uint64_t>(r) * n + r0;
++    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
++    for (uint32_t kp = 0u; kp < ksplit; ++kp) {
++        const float* p = yr + kp * plane + off;
++        v.x += p[lane + 0u]; v.y += p[lane + 32u]; v.z += p[lane + 64u]; v.w += p[lane + 96u];
++    }
++    tfq3_fwht128_simd4(v, lane);
++    uint32_t sr0 = tfq3_sr0(r0 + row_off, sr_split);
++    uint64_t base = static_cast<uint64_t>(r) * ldo + r0;
++    tfq3_store(out, base + lane +  0u, v.x * tfq3_sgn(0x9E3779B9u, sr0 + lane +  0u), out_f32);
++    tfq3_store(out, base + lane + 32u, v.y * tfq3_sgn(0x9E3779B9u, sr0 + lane + 32u), out_f32);
++    tfq3_store(out, base + lane + 64u, v.z * tfq3_sgn(0x9E3779B9u, sr0 + lane + 64u), out_f32);
++    tfq3_store(out, base + lane + 96u, v.w * tfq3_sgn(0x9E3779B9u, sr0 + lane + 96u), out_f32);
++}
++
++#define TF_TFQ3_DENSE_INST(B) \
++__global__ void tf_tfq3_wmma_sk8_##B##b(const uint32_t* W, const __half* S, const Tfq3Tables* T, const __half* X, float* YR, uint32_t rows, uint32_t n, uint32_t k) { tfq3_wmma_sk8_impl<B>(W, S, T, X, YR, rows, n, k); } \
++__global__ void tf_tfq3_wmma_fused_##B##b(const uint32_t* W, const __half* S, const Tfq3Tables* T, const __half* X, void* O, uint32_t rows, uint32_t k, uint32_t ldo, uint32_t sr, uint32_t ro, uint32_t f32) { tfq3_wmma_fused_impl<B>(W, S, T, X, O, rows, k, ldo, sr, ro, f32); } \
++__global__ void tf_tfq3_wmma_prefill64_##B##b(const uint32_t* W, const __half* S, const Tfq3Tables* T, const __half* X, void* O, uint32_t rows, uint32_t k, uint32_t ldo, uint32_t sr, uint32_t ro, uint32_t f32) { tfq3_wmma_prefill64_impl<B>(W, S, T, X, O, rows, k, ldo, sr, ro, f32); }
++
++TF_TFQ3_DENSE_INST(3)
++TF_TFQ3_DENSE_INST(4)
++TF_TFQ3_DENSE_INST(5)
++
++} // extern "C"
+diff --git a/zig/kernels/cuda/tfq3_common.cuh b/zig/kernels/cuda/tfq3_common.cuh
+new file mode 100644
+index 000000000..77b493dbc
+--- /dev/null
++++ b/zig/kernels/cuda/tfq3_common.cuh
+@@ -0,0 +1,265 @@
++#pragma once
++// Shared TFQ3 (2D-AffineCoset/half4 + 2D FWHT-128) CUDA device primitives.
++#include <cuda_bf16.h>
++#include <cuda_fp16.h>
++#include <stdint.h>
++
++struct Tfq3Tables {
++    uint32_t magic;
++    uint32_t version;
++    float    a3, b3, a4, b4, a5, b5;
++    uint32_t pad[8];
++    uint32_t lut3_u32[256];
++    uint32_t lut4_u32[1024];
++    uint32_t lut5_u32[1024];
++    uint2    c64_3[64];
++    uint2    c64_4[64];
++    uint2    c64_5[64];
++};
++
++struct Tfq3ExpertMeta {
++    uint32_t b_bits;
++    uint32_t heat_rank;
++    uint64_t gate_word_off;
++    uint64_t up_word_off;
++    uint64_t down_word_off;
++    uint32_t gate_sc_off;
++    uint32_t up_sc_off;
++    uint32_t down_sc_off;
++    float    gate_snr_db;
++    float    up_snr_db;
++    float    down_snr_db;
++    uint32_t reserved[2];
++};
++
++__device__ __forceinline__ float tfq3_sgn(uint32_t seed, uint32_t i) {
++    uint32_t h = (seed ^ i) * 2654435761u;
++    return ((h >> 31) & 1u) ? -1.0f : 1.0f;
++}
++
++__device__ __forceinline__ int2 tfq3_frag_home(uint32_t lane) {
++    int x = static_cast<int>(((lane & 1u) + ((lane >> 3) & 1u) * 2u) * 4u);
++    int y = static_cast<int>(((lane >> 1) & 3u) + ((lane >> 4) & 1u) * 4u);
++    return make_int2(x, y);
++}
++
++__device__ __forceinline__ uint32_t tfq3_sr0(uint32_t r0, uint32_t sr_split) {
++    return sr_split != 0u ? (r0 % sr_split) : r0;
++}
++
++__device__ __forceinline__ __half2 tfq3_u32_to_h2(uint32_t u) {
++    return *reinterpret_cast<const __half2*>(&u);
++}
++
++__device__ __forceinline__ void tfq3_fwht128_simd4(float4& v, uint32_t lane) {
++    #pragma unroll
++    for (uint32_t d = 1u; d <= 16u; d <<= 1) {
++        float ox = __shfl_xor_sync(0xFFFFFFFFu, v.x, d);
++        float oy = __shfl_xor_sync(0xFFFFFFFFu, v.y, d);
++        float oz = __shfl_xor_sync(0xFFFFFFFFu, v.z, d);
++        float ow = __shfl_xor_sync(0xFFFFFFFFu, v.w, d);
++        bool lo = (lane & d) == 0u;
++        v.x = lo ? (v.x + ox) : (ox - v.x);
++        v.y = lo ? (v.y + oy) : (oy - v.y);
++        v.z = lo ? (v.z + oz) : (oz - v.z);
++        v.w = lo ? (v.w + ow) : (ow - v.w);
++    }
++    float a0 = v.x + v.y, b0 = v.x - v.y;
++    float a1 = v.z + v.w, b1 = v.z - v.w;
++    constexpr float inv = 0.08838834764831845f;
++    v = make_float4((a0 + a1) * inv, (b0 + b1) * inv, (a0 - a1) * inv, (b0 - b1) * inv);
++}
++
++__device__ __forceinline__ void tfq3_store(void* out, uint64_t idx, float v, uint32_t out_f32) {
++    if (out_f32) {
++        reinterpret_cast<float*>(out)[idx] = v;
++    } else {
++        reinterpret_cast<__nv_bfloat16*>(out)[idx] = __float2bfloat16(v);
++    }
++}
++
++__device__ __forceinline__ float tfq3_glu(float g, float u, float lim, uint32_t act_mode) {
++    float gv = __bfloat162float(__float2bfloat16(g));
++    float uv = __bfloat162float(__float2bfloat16(u));
++    if (act_mode == 0u && lim > 0.0f) {
++        float fl = __bfloat162float(__float2bfloat16(lim));
++        gv = fminf(gv, fl);
++        uv = fminf(fmaxf(uv, -fl), fl);
++    }
++    float sg = gv / (1.0f + __expf(-gv));
++    sg = __bfloat162float(__float2bfloat16(sg));
++    return __bfloat162float(__float2bfloat16(sg * uv));
++}
++
++// Inkling-2 softcapped SwiGLU: matches zig/kernels/cuda/inkling2/modelopt.cu:act() bit-for-bit.
++__device__ __forceinline__ float tfq3_glu_softcap(float g, float u, float gate_cap, float up_cap) {
++    const float raw = __bfloat162float(__float2bfloat16_rn(g));
++    const float gc = gate_cap * tanhf(raw / gate_cap);
++    const float uc = up_cap * tanhf(__bfloat162float(__float2bfloat16_rn(u)) / up_cap);
++    const float sigmoid = 1.0f / (1.0f + expf(-raw));
++    return __bfloat162float(__float2bfloat16_rn((gc * sigmoid) * uc));
++}
++
++__device__ __forceinline__ void tfq3_q8_4b(
++    uint32_t& st, uint32_t wc, const Tfq3Tables* __restrict__ T,
++    __half2& q0a, __half2& q0b, __half2& q1a, __half2& q1b
++) {
++    uint32_t h0 = st * 0x9E3779B1u;
++    uint2 cs0 = __ldg(&T->c64_4[(h0 >> 16) & 63u]);
++    __half2 s0 = tfq3_u32_to_h2(cs0.x), t0 = tfq3_u32_to_h2(cs0.y);
++    uint32_t hl0 = h0 >> 22, c0 = hl0 & 3u, x0 = (hl0 >> 2) & 255u;
++    uint32_t sym0 = wc >> 24;
++    q0a = __hfma2(tfq3_u32_to_h2(__ldg(&T->lut4_u32[((sym0 ^ x0) << 2) | c0])), s0, t0);
++    st = (st << 8) | sym0;
++
++    uint32_t hl1 = (st * 0x9E3779B1u) >> 22, c1 = hl1 & 3u, x1 = (hl1 >> 2) & 255u;
++    uint32_t sym1 = (wc >> 16) & 255u;
++    q0b = __hfma2(tfq3_u32_to_h2(__ldg(&T->lut4_u32[((sym1 ^ x1) << 2) | c1])), s0, t0);
++    st = (st << 8) | sym1;
++
++    uint32_t h2 = st * 0x9E3779B1u;
++    uint2 cs2 = __ldg(&T->c64_4[(h2 >> 16) & 63u]);
++    __half2 s2 = tfq3_u32_to_h2(cs2.x), t2 = tfq3_u32_to_h2(cs2.y);
++    uint32_t hl2 = h2 >> 22, c2 = hl2 & 3u, x2 = (hl2 >> 2) & 255u;
++    uint32_t sym2 = (wc >> 8) & 255u;
++    q1a = __hfma2(tfq3_u32_to_h2(__ldg(&T->lut4_u32[((sym2 ^ x2) << 2) | c2])), s2, t2);
++    st = (st << 8) | sym2;
++
++    uint32_t hl3 = (st * 0x9E3779B1u) >> 22, c3 = hl3 & 3u, x3 = (hl3 >> 2) & 255u;
++    uint32_t sym3 = wc & 255u;
++    q1b = __hfma2(tfq3_u32_to_h2(__ldg(&T->lut4_u32[((sym3 ^ x3) << 2) | c3])), s2, t2);
++    st = (st << 8) | sym3;
++}
++
++__device__ __forceinline__ void tfq3_q8_3b(
++    uint32_t& st, uint32_t m24, const Tfq3Tables* __restrict__ T,
++    __half2& q0a, __half2& q0b, __half2& q1a, __half2& q1b
++) {
++    uint32_t h0 = st * 0x9E3779B1u;
++    uint2 cs0 = __ldg(&T->c64_3[(h0 >> 16) & 63u]);
++    __half2 s0 = tfq3_u32_to_h2(cs0.x), t0 = tfq3_u32_to_h2(cs0.y);
++    uint32_t hl0 = h0 >> 24, c0 = hl0 & 3u, x0 = (hl0 >> 2) & 63u;
++    uint32_t sym0 = (m24 >> 18) & 63u;
++    q0a = __hfma2(tfq3_u32_to_h2(__ldg(&T->lut3_u32[((sym0 ^ x0) << 2) | c0])), s0, t0);
++    st = (st << 6) | sym0;
++
++    uint32_t hl1 = (st * 0x9E3779B1u) >> 24, c1 = hl1 & 3u, x1 = (hl1 >> 2) & 63u;
++    uint32_t sym1 = (m24 >> 12) & 63u;
++    q0b = __hfma2(tfq3_u32_to_h2(__ldg(&T->lut3_u32[((sym1 ^ x1) << 2) | c1])), s0, t0);
++    st = (st << 6) | sym1;
++
++    uint32_t h2 = st * 0x9E3779B1u;
++    uint2 cs2 = __ldg(&T->c64_3[(h2 >> 16) & 63u]);
++    __half2 s2 = tfq3_u32_to_h2(cs2.x), t2 = tfq3_u32_to_h2(cs2.y);
++    uint32_t hl2 = h2 >> 24, c2 = hl2 & 3u, x2 = (hl2 >> 2) & 63u;
++    uint32_t sym2 = (m24 >> 6) & 63u;
++    q1a = __hfma2(tfq3_u32_to_h2(__ldg(&T->lut3_u32[((sym2 ^ x2) << 2) | c2])), s2, t2);
++    st = (st << 6) | sym2;
++
++    uint32_t hl3 = (st * 0x9E3779B1u) >> 24, c3 = hl3 & 3u, x3 = (hl3 >> 2) & 63u;
++    uint32_t sym3 = m24 & 63u;
++    q1b = __hfma2(tfq3_u32_to_h2(__ldg(&T->lut3_u32[((sym3 ^ x3) << 2) | c3])), s2, t2);
++    st = (st << 6) | sym3;
++}
++
++__device__ __forceinline__ void tfq3_q8_5b(
++    uint32_t& st, uint32_t hi8, uint32_t lo32, const Tfq3Tables* __restrict__ T,
++    __half2& q0a, __half2& q0b, __half2& q1a, __half2& q1b
++) {
++    uint32_t h0 = st * 0x9E3779B1u;
++    uint2 cs0 = __ldg(&T->c64_5[(h0 >> 16) & 63u]);
++    __half2 s0 = tfq3_u32_to_h2(cs0.x), t0 = tfq3_u32_to_h2(cs0.y);
++    uint32_t sym0 = (hi8 << 2) | (lo32 >> 30);
++    q0a = __hfma2(tfq3_u32_to_h2(__ldg(&T->lut5_u32[(sym0 ^ (h0 >> 22)) & 1023u])), s0, t0);
++    st = (st << 10) | sym0;
++
++    uint32_t h1 = st * 0x9E3779B1u;
++    uint32_t sym1 = (lo32 >> 20) & 1023u;
++    q0b = __hfma2(tfq3_u32_to_h2(__ldg(&T->lut5_u32[(sym1 ^ (h1 >> 22)) & 1023u])), s0, t0);
++    st = (st << 10) | sym1;
++
++    uint32_t h2 = st * 0x9E3779B1u;
++    uint2 cs2 = __ldg(&T->c64_5[(h2 >> 16) & 63u]);
++    __half2 s2 = tfq3_u32_to_h2(cs2.x), t2 = tfq3_u32_to_h2(cs2.y);
++    uint32_t sym2 = (lo32 >> 10) & 1023u;
++    q1a = __hfma2(tfq3_u32_to_h2(__ldg(&T->lut5_u32[(sym2 ^ (h2 >> 22)) & 1023u])), s2, t2);
++    st = (st << 10) | sym2;
++
++    uint32_t h3 = st * 0x9E3779B1u;
++    uint32_t sym3 = lo32 & 1023u;
++    q1b = __hfma2(tfq3_u32_to_h2(__ldg(&T->lut5_u32[(sym3 ^ (h3 >> 22)) & 1023u])), s2, t2);
++    st = (st << 10) | sym3;
++}
++
++template <uint32_t BITS>
++__device__ __forceinline__ uint32_t tfq3_init_st(const uint32_t* __restrict__ w_base, uint32_t bc0, uint32_t lane) {
++    if (bc0 == 0u) return 0x13579BDFu ^ (lane * 0x9E3779B1u);
++    if constexpr (BITS == 4u) return __ldg(&reinterpret_cast<const uint4*>(w_base)[(static_cast<uint64_t>(bc0) * 2ull - 1ull) * 32ull + lane]).w;
++    return __ldg(&w_base[(static_cast<uint64_t>(bc0) * (BITS * 2u) - 1ull) * 32ull + lane]);
++}
++
++__device__ __forceinline__ void tfq3_dot1_acc(
++    __half2 q0a, __half2 q0b, __half2 q1a, __half2 q1b,
++    const __half* __restrict__ xr, uint32_t cb, float& b0, float& b1
++) {
++    uint2 raw = *reinterpret_cast<const uint2*>(xr + cb);
++    __half2 xa = tfq3_u32_to_h2(raw.x), xb = tfq3_u32_to_h2(raw.y);
++    float2 fa = __half22float2(xa), fb = __half22float2(xb);
++    float2 g0a = __half22float2(q0a), g0b = __half22float2(q0b);
++    float2 g1a = __half22float2(q1a), g1b = __half22float2(q1b);
++    b0 = fmaf(g0a.x, fa.x, fmaf(g0a.y, fa.y, fmaf(g0b.x, fb.x, fmaf(g0b.y, fb.y, b0))));
++    b1 = fmaf(g1a.x, fa.x, fmaf(g1a.y, fa.y, fmaf(g1b.x, fb.x, fmaf(g1b.y, fb.y, b1))));
++}
++
++template <uint32_t BITS>
++__device__ __forceinline__ void tfq3_mv_range1(
++    const uint32_t* __restrict__ w_base, const __half* __restrict__ sc_base,
++    uint32_t bc0, uint32_t bc1, const Tfq3Tables* __restrict__ T,
++    const __half* __restrict__ xr, uint32_t lane, int2 home, float& acc0, float& acc1,
++    uint32_t initial_st = 0u, bool has_initial = false
++) {
++    uint32_t st = has_initial ? initial_st : tfq3_init_st<BITS>(w_base, bc0, lane);
++    acc0 = 0.0f; acc1 = 0.0f;
++    for (uint32_t bc = bc0; bc < bc1; ++bc) {
++        float ba0 = 0.0f, ba1 = 0.0f;
++        __half2 q0a, q0b, q1a, q1b;
++        if constexpr (BITS == 4u) {
++            const uint4* w4 = reinterpret_cast<const uint4*>(w_base);
++            uint32_t cb = (bc << 7) + static_cast<uint32_t>(home.x);
++            #pragma unroll
++            for (uint32_t h = 0u; h < 2u; ++h) {
++                uint4 v = __ldg(&w4[(bc * 2u + h) * 32u + lane]);
++                uint32_t ch = cb + (h << 6);
++                tfq3_q8_4b(st, v.x, T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, ch +  0u, ba0, ba1);
++                tfq3_q8_4b(st, v.y, T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, ch + 16u, ba0, ba1);
++                tfq3_q8_4b(st, v.z, T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, ch + 32u, ba0, ba1);
++                tfq3_q8_4b(st, v.w, T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, ch + 48u, ba0, ba1);
++            }
++        } else if constexpr (BITS == 3u) {
++            for (uint32_t h = 0u; h < 2u; ++h) {
++                const uint32_t* blk = w_base + (static_cast<uint64_t>(bc) * 6ull + h * 3ull) * 32ull + lane;
++                uint32_t a0 = __ldg(&blk[0]), a1 = __ldg(&blk[32]), a2 = __ldg(&blk[64]);
++                uint32_t cb = (bc << 7) + (h << 6) + static_cast<uint32_t>(home.x);
++                tfq3_q8_3b(st, a0 >> 8,                               T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, cb +  0u, ba0, ba1);
++                tfq3_q8_3b(st, ((a0 << 16) | (a1 >> 16)) & 0xFFFFFFu, T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, cb + 16u, ba0, ba1);
++                tfq3_q8_3b(st, ((a1 <<  8) | (a2 >> 24)) & 0xFFFFFFu, T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, cb + 32u, ba0, ba1);
++                tfq3_q8_3b(st, a2 & 0xFFFFFFu,                        T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, cb + 48u, ba0, ba1);
++            }
++        } else {
++            for (uint32_t h = 0u; h < 2u; ++h) {
++                const uint32_t* blk = w_base + (static_cast<uint64_t>(bc) * 10ull + h * 5ull) * 32ull + lane;
++                uint32_t w0 = __ldg(&blk[0]), w1 = __ldg(&blk[32]), w2 = __ldg(&blk[64]), w3 = __ldg(&blk[96]), w4 = __ldg(&blk[128]);
++                uint32_t cb = (bc << 7) + (h << 6) + static_cast<uint32_t>(home.x);
++                tfq3_q8_5b(st, w0 >> 24,          (w0 <<  8) | (w1 >> 24), T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, cb +  0u, ba0, ba1);
++                tfq3_q8_5b(st, (w1 >> 16) & 255u, (w1 << 16) | (w2 >> 16), T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, cb + 16u, ba0, ba1);
++                tfq3_q8_5b(st, (w2 >>  8) & 255u, (w2 << 24) | (w3 >>  8), T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, cb + 32u, ba0, ba1);
++                tfq3_q8_5b(st, w3 & 255u,          w4,                     T, q0a, q0b, q1a, q1b); tfq3_dot1_acc(q0a, q0b, q1a, q1b, xr, cb + 48u, ba0, ba1);
++            }
++        }
++        float sc = __half2float(__ldg(&sc_base[bc]));
++        acc0 = fmaf(ba0, sc, acc0);
++        acc1 = fmaf(ba1, sc, acc1);
++    }
++    acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 1); acc0 += __shfl_xor_sync(0xFFFFFFFFu, acc0, 8);
++    acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 1); acc1 += __shfl_xor_sync(0xFFFFFFFFu, acc1, 8);
++}
+diff --git a/zig/kernels/cuda/tfq3_moe.cu b/zig/kernels/cuda/tfq3_moe.cu
+new file mode 100644
+index 000000000..965f6a81a
+--- /dev/null
++++ b/zig/kernels/cuda/tfq3_moe.cu
+@@ -0,0 +1,205 @@
++// TensorFold TFQ3 (3/4/5-bit HeatAlloc TFPW) Routed MoE CUDA Kernels (GLM-5.3-Flash & Qwen3.8-Flash-Next).
++#include "tfq3_common.cuh"
++
++__device__ __forceinline__ void tfq3_mv1_dispatch(
++    uint32_t bits, const uint32_t* __restrict__ w_base, const __half* __restrict__ sc_base,
++    uint32_t n_bc, const Tfq3Tables* __restrict__ T, const __half* __restrict__ xr,
++    uint32_t lane, int2 home, float& a0, float& a1, const uint32_t* seed = nullptr
++) {
++    if (bits == 4u) {
++        tfq3_mv_range1<4u>(w_base, sc_base, 0u, n_bc, T, xr, lane, home, a0, a1, seed ? seed[lane] : 0u, seed != nullptr);
++    } else if (bits == 3u) {
++        tfq3_mv_range1<3u>(w_base, sc_base, 0u, n_bc, T, xr, lane, home, a0, a1, seed ? seed[lane] : 0u, seed != nullptr);
++    } else {
++        tfq3_mv_range1<5u>(w_base, sc_base, 0u, n_bc, T, xr, lane, home, a0, a1, seed ? seed[lane] : 0u, seed != nullptr);
++    }
++}
++
++extern "C" {
++
++// Fused MoE gate+up -> inv-FWHT-128 -> SwiGLU -> fwd-FWHT-128 -> act_rot[slot_flat, inter].
++__global__ void tf_tfq3_moe_gu_swiglu(
++    const uint32_t* __restrict__ W,
++    const __half* __restrict__ scales,
++    const Tfq3ExpertMeta* __restrict__ metas,
++    const Tfq3Tables* __restrict__ T,
++    const __half* __restrict__ X_rot,
++    const int32_t* __restrict__ picks,
++    __half* __restrict__ act_rot,
++    uint32_t dims,
++    uint32_t inter,
++    uint32_t experts,
++    uint32_t top_k,
++    uint32_t pick_stride,
++    float lim,
++    uint32_t act_mode,
++    uint32_t inter_offset
++) {
++    uint32_t br = blockIdx.x, slot_flat = blockIdx.y;
++    uint32_t row = slot_flat / top_k, s = slot_flat - row * top_k;
++    int32_t eid = picks[static_cast<uint64_t>(row) * pick_stride + s];
++    if (eid < 0 || static_cast<uint32_t>(eid) >= experts) return;
++
++    Tfq3ExpertMeta em = metas[eid];
++    uint32_t bits = em.b_bits, wpb = bits * 2u, n_bc = dims >> 7;
++    uint32_t sg = threadIdx.x >> 5, lane = threadIdx.x & 31u;
++    uint32_t strip = br * 8u + sg, r0 = br * 128u;
++    int2 home = tfq3_frag_home(lane);
++    const __half* xr = X_rot + static_cast<uint64_t>(row) * dims;
++    const uint32_t* wg = W + em.gate_word_off + static_cast<uint64_t>(strip) * n_bc * wpb * 32ull;
++    const uint32_t* wu = W + em.up_word_off   + static_cast<uint64_t>(strip) * n_bc * wpb * 32ull;
++    const __half* sg_p = scales + em.gate_sc_off + static_cast<uint64_t>(br) * n_bc;
++    const __half* su_p = scales + em.up_sc_off   + static_cast<uint64_t>(br) * n_bc;
++
++    __shared__ float tg_g[128], tg_u[128];
++    float g0, g1, u0, u1;
++    tfq3_mv1_dispatch(bits, wg, sg_p, n_bc, T, xr, lane, home, g0, g1);
++    tfq3_mv1_dispatch(bits, wu, su_p, n_bc, T, xr, lane, home, u0, u1);
++    if ((lane & 9u) == 0u) {
++        uint32_t idx = sg * 16u + home.y;
++        tg_g[idx] = g0; tg_g[idx + 8u] = g1;
++        tg_u[idx] = u0; tg_u[idx + 8u] = u1;
++    }
++    __syncthreads();
++    if (sg == 0u) {
++        float4 gv = make_float4(tg_g[lane], tg_g[lane + 32u], tg_g[lane + 64u], tg_g[lane + 96u]);
++        float4 uv = make_float4(tg_u[lane], tg_u[lane + 32u], tg_u[lane + 64u], tg_u[lane + 96u]);
++        tfq3_fwht128_simd4(gv, lane);
++        tfq3_fwht128_simd4(uv, lane);
++        float4 z;
++        z.x = tfq3_glu(gv.x * tfq3_sgn(0x9E3779B9u, r0 + inter_offset + lane +  0u), uv.x * tfq3_sgn(0x9E3779B9u, r0 + inter_offset + lane +  0u), lim, act_mode) * tfq3_sgn(0x12345678u, r0 + inter_offset + lane +  0u);
++        z.y = tfq3_glu(gv.y * tfq3_sgn(0x9E3779B9u, r0 + inter_offset + lane + 32u), uv.y * tfq3_sgn(0x9E3779B9u, r0 + inter_offset + lane + 32u), lim, act_mode) * tfq3_sgn(0x12345678u, r0 + inter_offset + lane + 32u);
++        z.z = tfq3_glu(gv.z * tfq3_sgn(0x9E3779B9u, r0 + inter_offset + lane + 64u), uv.z * tfq3_sgn(0x9E3779B9u, r0 + inter_offset + lane + 64u), lim, act_mode) * tfq3_sgn(0x12345678u, r0 + inter_offset + lane + 64u);
++        z.w = tfq3_glu(gv.w * tfq3_sgn(0x9E3779B9u, r0 + inter_offset + lane + 96u), uv.w * tfq3_sgn(0x9E3779B9u, r0 + inter_offset + lane + 96u), lim, act_mode) * tfq3_sgn(0x12345678u, r0 + inter_offset + lane + 96u);
++        tfq3_fwht128_simd4(z, lane);
++        __half* dst = act_rot + static_cast<uint64_t>(slot_flat) * inter + r0;
++        dst[lane +  0u] = __float2half(z.x);
++        dst[lane + 32u] = __float2half(z.y);
++        dst[lane + 64u] = __float2half(z.z);
++        dst[lane + 96u] = __float2half(z.w);
++    }
++}
++
++// Fused MoE gate+up -> inv-FWHT-128 -> Inkling-2 softcapped SwiGLU -> fwd-FWHT-128 -> act_rot[slot_flat, inter].
++__global__ void tf_tfq3_moe_gu_softcap(
++    const uint32_t* __restrict__ W,
++    const __half* __restrict__ scales,
++    const Tfq3ExpertMeta* __restrict__ metas,
++    const Tfq3Tables* __restrict__ T,
++    const __half* __restrict__ X_rot,
++    const int32_t* __restrict__ picks,
++    __half* __restrict__ act_rot,
++    uint32_t dims,
++    uint32_t inter,
++    uint32_t experts,
++    uint32_t top_k,
++    uint32_t pick_stride,
++    float gate_cap,
++    float up_cap,
++    uint32_t inter_offset
++) {
++    uint32_t br = blockIdx.x, slot_flat = blockIdx.y;
++    uint32_t row = slot_flat / top_k, s = slot_flat - row * top_k;
++    int32_t eid = picks[static_cast<uint64_t>(row) * pick_stride + s];
++    if (eid < 0 || static_cast<uint32_t>(eid) >= experts) return;
++
++    Tfq3ExpertMeta em = metas[eid];
++    uint32_t bits = em.b_bits, wpb = bits * 2u, n_bc = dims >> 7;
++    uint32_t sg = threadIdx.x >> 5, lane = threadIdx.x & 31u;
++    uint32_t strip = br * 8u + sg, r0 = br * 128u;
++    int2 home = tfq3_frag_home(lane);
++    const __half* xr = X_rot + static_cast<uint64_t>(row) * dims;
++    const uint32_t* wg = W + em.gate_word_off + static_cast<uint64_t>(strip) * n_bc * wpb * 32ull;
++    const uint32_t* wu = W + em.up_word_off   + static_cast<uint64_t>(strip) * n_bc * wpb * 32ull;
++    const __half* sg_p = scales + em.gate_sc_off + static_cast<uint64_t>(br) * n_bc;
++    const __half* su_p = scales + em.up_sc_off   + static_cast<uint64_t>(br) * n_bc;
++
++    __shared__ float tg_g[128], tg_u[128];
++    float g0, g1, u0, u1;
++    tfq3_mv1_dispatch(bits, wg, sg_p, n_bc, T, xr, lane, home, g0, g1);
++    tfq3_mv1_dispatch(bits, wu, su_p, n_bc, T, xr, lane, home, u0, u1);
++    if ((lane & 9u) == 0u) {
++        uint32_t idx = sg * 16u + home.y;
++        tg_g[idx] = g0; tg_g[idx + 8u] = g1;
++        tg_u[idx] = u0; tg_u[idx + 8u] = u1;
++    }
++    __syncthreads();
++    if (sg == 0u) {
++        float4 gv = make_float4(tg_g[lane], tg_g[lane + 32u], tg_g[lane + 64u], tg_g[lane + 96u]);
++        float4 uv = make_float4(tg_u[lane], tg_u[lane + 32u], tg_u[lane + 64u], tg_u[lane + 96u]);
++        tfq3_fwht128_simd4(gv, lane);
++        tfq3_fwht128_simd4(uv, lane);
++        float4 z;
++        z.x = tfq3_glu_softcap(gv.x * tfq3_sgn(0x9E3779B9u, r0 + inter_offset + lane +  0u), uv.x * tfq3_sgn(0x9E3779B9u, r0 + inter_offset + lane +  0u), gate_cap, up_cap) * tfq3_sgn(0x12345678u, r0 + inter_offset + lane +  0u);
++        z.y = tfq3_glu_softcap(gv.y * tfq3_sgn(0x9E3779B9u, r0 + inter_offset + lane + 32u), uv.y * tfq3_sgn(0x9E3779B9u, r0 + inter_offset + lane + 32u), gate_cap, up_cap) * tfq3_sgn(0x12345678u, r0 + inter_offset + lane + 32u);
++        z.z = tfq3_glu_softcap(gv.z * tfq3_sgn(0x9E3779B9u, r0 + inter_offset + lane + 64u), uv.z * tfq3_sgn(0x9E3779B9u, r0 + inter_offset + lane + 64u), gate_cap, up_cap) * tfq3_sgn(0x12345678u, r0 + inter_offset + lane + 64u);
++        z.w = tfq3_glu_softcap(gv.w * tfq3_sgn(0x9E3779B9u, r0 + inter_offset + lane + 96u), uv.w * tfq3_sgn(0x9E3779B9u, r0 + inter_offset + lane + 96u), gate_cap, up_cap) * tfq3_sgn(0x12345678u, r0 + inter_offset + lane + 96u);
++        tfq3_fwht128_simd4(z, lane);
++        __half* dst = act_rot + static_cast<uint64_t>(slot_flat) * inter + r0;
++        dst[lane +  0u] = __float2half(z.x);
++        dst[lane + 32u] = __float2half(z.y);
++        dst[lane + 64u] = __float2half(z.z);
++        dst[lane + 96u] = __float2half(z.w);
++    }
++}
++
++// Fused MoE down -> inv-FWHT-128 -> ey[row, slot, dims] (bf16 or f32); grid=(dims/128, rows*top_k), block=256.
++__global__ void tf_tfq3_moe_down(
++    const uint32_t* __restrict__ W,
++    const __half* __restrict__ scales,
++    const Tfq3ExpertMeta* __restrict__ metas,
++    const Tfq3Tables* __restrict__ T,
++    const __half* __restrict__ act_rot,
++    const int32_t* __restrict__ picks,
++    void* __restrict__ ey,
++    uint32_t dims,
++    uint32_t inter,
++    uint32_t experts,
++    uint32_t top_k,
++    uint32_t pick_stride,
++    uint32_t out_slot_stride,
++    uint32_t out_f32
++) {
++    uint32_t br = blockIdx.x, slot_flat = blockIdx.y;
++    uint32_t row = slot_flat / top_k, s = slot_flat - row * top_k;
++    int32_t eid = picks[static_cast<uint64_t>(row) * pick_stride + s];
++    if (eid < 0 || static_cast<uint32_t>(eid) >= experts) return;
++
++    Tfq3ExpertMeta em = metas[eid];
++    uint32_t bits = em.b_bits, wpb = bits * 2u, n_bc = inter >> 7;
++    uint32_t sg = threadIdx.x >> 5, lane = threadIdx.x & 31u;
++    uint32_t strip = br * 8u + sg, r0 = br * 128u;
++    int2 home = tfq3_frag_home(lane);
++    const __half* ar = act_rot + static_cast<uint64_t>(slot_flat) * inter;
++    const uint32_t* wd = W + em.down_word_off + static_cast<uint64_t>(strip) * n_bc * wpb * 32ull;
++    const __half* sd_p = scales + em.down_sc_off + static_cast<uint64_t>(br) * n_bc;
++
++    __shared__ float tg_y[128];
++    float a0, a1;
++    const uint32_t* seed = em.reserved[1] ? W + em.reserved[0] + static_cast<uint64_t>(strip) * 32u : nullptr;
++    tfq3_mv1_dispatch(bits, wd, sd_p, n_bc, T, ar, lane, home, a0, a1, seed);
++    if ((lane & 9u) == 0u) {
++        uint32_t idx = sg * 16u + home.y;
++        tg_y[idx] = a0; tg_y[idx + 8u] = a1;
++    }
++    __syncthreads();
++    if (sg == 0u) {
++        float4 v = make_float4(tg_y[lane], tg_y[lane + 32u], tg_y[lane + 64u], tg_y[lane + 96u]);
++        tfq3_fwht128_simd4(v, lane);
++        uint64_t base = (static_cast<uint64_t>(row) * out_slot_stride + s) * dims + r0;
++        tfq3_store(ey, base + lane +  0u, v.x * tfq3_sgn(0x9E3779B9u, r0 + lane +  0u), out_f32);
++        tfq3_store(ey, base + lane + 32u, v.y * tfq3_sgn(0x9E3779B9u, r0 + lane + 32u), out_f32);
++        tfq3_store(ey, base + lane + 64u, v.z * tfq3_sgn(0x9E3779B9u, r0 + lane + 64u), out_f32);
++        tfq3_store(ey, base + lane + 96u, v.w * tfq3_sgn(0x9E3779B9u, r0 + lane + 96u), out_f32);
++    }
++}
++
++// The contract checks the production helper's BF16 SiLU point in both activation branches.
++__global__ void tf_tfq3_glu_contract(float* out) {
++    if (threadIdx.x == 0u) {
++        out[0] = tfq3_glu(0.5f, 1.5f, 7.0f, 0u);
++        out[1] = tfq3_glu(0.5f, 1.5f, 7.0f, 1u);
++    }
++}
++
++} // extern "C"
+diff --git a/zig/src/core/contract/registry_joins.zig b/zig/src/core/contract/registry_joins.zig
+index 7631c78dd..7810cf63a 100644
+--- a/zig/src/core/contract/registry_joins.zig
++++ b/zig/src/core/contract/registry_joins.zig
+@@ -4,6 +4,7 @@ const registry = @import("registry.zig");
+ pub const cuda_after = @import("registry_media.zig").cuda ++
+     @import("nemotron_prompt_records.zig").cuda ++
+     @import("glm_cuda_records.zig").cuda ++
++    @import("tfq3_records.zig").cuda ++
+     @import("registry_shared_attention.zig").records(registry.CudaRecord) ++
+     @import("gemma_cuda_records.zig").cuda ++
+     @import("spark_cuda_records.zig").cuda ++
+diff --git a/zig/src/core/contract/tfq3_records.zig b/zig/src/core/contract/tfq3_records.zig
+new file mode 100644
+index 000000000..7d087c874
+--- /dev/null
++++ b/zig/src/core/contract/tfq3_records.zig
+@@ -0,0 +1,54 @@
++//! TFQ3 launch geometry and nvcc 13.0's usage on sm_80/86/89/120/121, measured on a GB10; later compilers stay pending.
++const std = @import("std");
++const reg = @import("registry.zig");
++const U = @FieldType(reg.CudaRecord, "usage");
++const measured = [_]struct { []const u8, U }{
++    .{ "tf_tfq3_fwht_x", .{ .{ .regs = 14, .static = 0, .bound = 0 }, .{ .regs = 14, .static = 0, .bound = 0 }, .{ .regs = 14, .static = 0, .bound = 0 }, .{ .regs = 16, .static = 0, .bound = 0 }, .{ .regs = 16, .static = 0, .bound = 0 } } },
++    .{ "tf_tfq3_fwht_y", .{ .{ .regs = 32, .static = 0, .bound = 0 }, .{ .regs = 35, .static = 0, .bound = 0 }, .{ .regs = 35, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 } } },
++    .{ "tf_tfq3_moe_gu_swiglu", .{ .{ .regs = 32, .static = 1024, .bound = 0 }, .{ .regs = 40, .static = 1024, .bound = 0 }, .{ .regs = 40, .static = 1024, .bound = 0 }, .{ .regs = 46, .static = 1024, .bound = 0 }, .{ .regs = 46, .static = 1024, .bound = 0 } } },
++    .{ "tf_tfq3_moe_gu_softcap", .{ .{ .regs = 32, .static = 1024, .bound = 0 }, .{ .regs = 40, .static = 1024, .bound = 0 }, .{ .regs = 40, .static = 1024, .bound = 0 }, .{ .regs = 43, .static = 1024, .bound = 0 }, .{ .regs = 43, .static = 1024, .bound = 0 } } },
++    .{ "tf_tfq3_moe_down", .{ .{ .regs = 40, .static = 512, .bound = 0 }, .{ .regs = 43, .static = 512, .bound = 0 }, .{ .regs = 43, .static = 512, .bound = 0 }, .{ .regs = 43, .static = 512, .bound = 0 }, .{ .regs = 43, .static = 512, .bound = 0 } } },
++    .{ "tf_tfq3_glu_contract", .{ .{ .regs = 8, .static = 0, .bound = 0 }, .{ .regs = 8, .static = 0, .bound = 0 }, .{ .regs = 8, .static = 0, .bound = 0 }, .{ .regs = 8, .static = 0, .bound = 0 }, .{ .regs = 8, .static = 0, .bound = 0 } } },
++    .{ "tf_tfq3_wmma_sk8_3b", .{ .{ .regs = 60, .static = 7424, .bound = 0 }, .{ .regs = 48, .static = 7424, .bound = 0 }, .{ .regs = 48, .static = 7424, .bound = 0 }, .{ .regs = 40, .static = 7424, .bound = 0 }, .{ .regs = 40, .static = 7424, .bound = 0 } } },
++    .{ "tf_tfq3_wmma_fused_3b", .{ .{ .regs = 47, .static = 10496, .bound = 0 }, .{ .regs = 47, .static = 10496, .bound = 0 }, .{ .regs = 47, .static = 10496, .bound = 0 }, .{ .regs = 48, .static = 10496, .bound = 0 }, .{ .regs = 48, .static = 10496, .bound = 0 } } },
++    .{ "tf_tfq3_wmma_prefill64_3b", .{ .{ .regs = 128, .static = 32768, .bound = 0 }, .{ .regs = 122, .static = 32768, .bound = 0 }, .{ .regs = 122, .static = 32768, .bound = 0 }, .{ .regs = 130, .static = 32768, .bound = 0 }, .{ .regs = 130, .static = 32768, .bound = 0 } } },
++    .{ "tf_tfq3_wmma_sk8_4b", .{ .{ .regs = 55, .static = 7424, .bound = 0 }, .{ .regs = 48, .static = 7424, .bound = 0 }, .{ .regs = 48, .static = 7424, .bound = 0 }, .{ .regs = 48, .static = 7424, .bound = 0 }, .{ .regs = 48, .static = 7424, .bound = 0 } } },
++    .{ "tf_tfq3_wmma_fused_4b", .{ .{ .regs = 47, .static = 10496, .bound = 0 }, .{ .regs = 47, .static = 10496, .bound = 0 }, .{ .regs = 47, .static = 10496, .bound = 0 }, .{ .regs = 48, .static = 10496, .bound = 0 }, .{ .regs = 48, .static = 10496, .bound = 0 } } },
++    .{ "tf_tfq3_wmma_prefill64_4b", .{ .{ .regs = 128, .static = 32768, .bound = 0 }, .{ .regs = 128, .static = 32768, .bound = 0 }, .{ .regs = 128, .static = 32768, .bound = 0 }, .{ .regs = 128, .static = 32768, .bound = 0 }, .{ .regs = 128, .static = 32768, .bound = 0 } } },
++    .{ "tf_tfq3_wmma_sk8_5b", .{ .{ .regs = 62, .static = 7424, .bound = 0 }, .{ .regs = 48, .static = 7424, .bound = 0 }, .{ .regs = 48, .static = 7424, .bound = 0 }, .{ .regs = 48, .static = 7424, .bound = 0 }, .{ .regs = 48, .static = 7424, .bound = 0 } } },
++    .{ "tf_tfq3_wmma_fused_5b", .{ .{ .regs = 48, .static = 10496, .bound = 0 }, .{ .regs = 48, .static = 10496, .bound = 0 }, .{ .regs = 48, .static = 10496, .bound = 0 }, .{ .regs = 48, .static = 10496, .bound = 0 }, .{ .regs = 48, .static = 10496, .bound = 0 } } },
++    .{ "tf_tfq3_wmma_prefill64_5b", .{ .{ .regs = 128, .static = 32768, .bound = 0 }, .{ .regs = 128, .static = 32768, .bound = 0 }, .{ .regs = 128, .static = 32768, .bound = 0 }, .{ .regs = 128, .static = 32768, .bound = 0 }, .{ .regs = 128, .static = 32768, .bound = 0 } } },
++};
++fn usage(comptime symbol: []const u8) U {
++    // TP global-coordinate arguments change the GU kernels; their resource figures await this port's compile receipt.
++    if (std.mem.eql(u8, symbol, "tf_tfq3_moe_gu_swiglu") or std.mem.eql(u8, symbol, "tf_tfq3_moe_gu_softcap") or std.mem.eql(u8, symbol, "tf_tfq3_moe_down")) return reg.none;
++    for (measured) |m| if (std.mem.eql(u8, m[0], symbol)) return m[1];
++    @compileError("no measured TFQ3 usage for " ++ symbol);
++}
++pub const cuda = blk: {
++    var out: [15]reg.CudaRecord = undefined;
++    const fixed = .{
++        .{ "tf_tfq3_fwht_x", "tfq3", 32 },
++        .{ "tf_tfq3_fwht_y", "tfq3", 32 },
++        .{ "tf_tfq3_moe_gu_swiglu", "tfq3_moe", 256 },
++        .{ "tf_tfq3_moe_gu_softcap", "tfq3_moe", 256 },
++        .{ "tf_tfq3_moe_down", "tfq3_moe", 256 },
++        .{ "tf_tfq3_glu_contract", "tfq3_moe", 32 },
++    };
++    for (fixed, 0..) |entry, i| out[i] = .{
++        .launch = .{ .name = "tfq3 " ++ entry[0], .symbol = entry[0], .image = entry[1], .threads = entry[2], .min_sm = 80 },
++        .usage = usage(entry[0]),
++        .later_pending = true,
++    };
++    var i: usize = fixed.len;
++    for (.{ "3b", "4b", "5b" }) |bits| for (.{ "sk8", "fused", "prefill64" }) |kind| {
++        const symbol = "tf_tfq3_wmma_" ++ kind ++ "_" ++ bits;
++        out[i] = .{
++            .launch = .{ .name = "tfq3 " ++ symbol, .symbol = symbol, .image = "tfq3", .threads = if (kind[0] == 's') 128 else 256, .min_sm = 80 },
++            .usage = usage(symbol),
++            .later_pending = true,
++        };
++        i += 1;
++    };
++    break :blk out;
++};
+diff --git a/zig/src/core/mlx_affine.zig b/zig/src/core/mlx_affine.zig
+new file mode 100644
+index 000000000..8522a8cdf
+--- /dev/null
++++ b/zig/src/core/mlx_affine.zig
+@@ -0,0 +1,102 @@
++//! MLX affine Q4/Q8 group-64 reconstruction used by the TFQ3 checkpoint's residual tensors.
++const std = @import("std");
++
++pub const Layout = struct { rows: usize, cols: usize, bits: usize, groups: usize };
++
++pub fn layout(w: anytype, s: anytype, b: anytype) !Layout {
++    if (w.dtype != .u32 or w.rank < 2 or s.rank != w.rank or b.rank != w.rank) return error.BadAffine;
++    if (size(s.dtype) == 0 or size(b.dtype) == 0) return error.BadAffine;
++    const last = w.rank - 1;
++    var rows: usize = 1;
++    for (0..last) |axis| {
++        if (s.shape[axis] != w.shape[axis] or b.shape[axis] != w.shape[axis]) return error.BadAffine;
++        rows = try std.math.mul(usize, rows, w.shape[axis]);
++    }
++    const groups = s.shape[last];
++    if (rows == 0 or groups == 0 or b.shape[last] != groups) return error.BadAffine;
++    const cols = try std.math.mul(usize, groups, 64);
++    const word_bits = try std.math.mul(usize, w.shape[last], 32);
++    if (word_bits % cols != 0) return error.BadAffine;
++    const bits = word_bits / cols;
++    if (bits != 4 and bits != 8) return error.BadAffine;
++    const weight_bytes = try std.math.mul(usize, try std.math.mul(usize, rows, w.shape[last]), 4);
++    const scale_count = try std.math.mul(usize, rows, groups);
++    if (w.bytes.len != weight_bytes or s.bytes.len != try std.math.mul(usize, scale_count, size(s.dtype)) or b.bytes.len != try std.math.mul(usize, scale_count, size(b.dtype))) return error.BadAffine;
++    return .{ .rows = rows, .cols = cols, .bits = bits, .groups = groups };
++}
++
++fn size(dtype: anytype) usize {
++    return switch (dtype) { .bf16, .f16 => 2, .f32 => 4, else => 0 };
++}
++
++fn scalar(t: anytype, i: usize) !f32 {
++    return switch (t.dtype) {
++        .bf16 => @bitCast(@as(u32, std.mem.readInt(u16, t.bytes[i * 2 ..][0..2], .little)) << 16),
++        .f16 => @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, t.bytes[i * 2 ..][0..2], .little)))),
++        .f32 => @bitCast(std.mem.readInt(u32, t.bytes[i * 4 ..][0..4], .little)),
++        else => error.BadAffine,
++    };
++}
++
++fn bf16(v: f32) u16 {
++    const u: u32 = @bitCast(v);
++    return @truncate((u +% 0x7fff +% ((u >> 16) & 1)) >> 16);
++}
++
++pub fn decode(a: std.mem.Allocator, w: anytype, s: anytype, b: anytype) ![]u16 {
++    @setFloatMode(.strict);
++    const l = try layout(w, s, b);
++    if (size(s.dtype) == 0 or size(b.dtype) == 0) return error.BadAffine;
++    const out = try a.alloc(u16, try std.math.mul(usize, l.rows, l.cols));
++    errdefer a.free(out);
++    const per_word = 32 / l.bits;
++    const mask: u32 = if (l.bits == 8) 255 else 15;
++    for (0..l.rows) |r| for (0..l.groups) |g| {
++        const scale = try scalar(s, r * l.groups + g);
++        const bias = try scalar(b, r * l.groups + g);
++        if (!std.math.isFinite(scale) or !std.math.isFinite(bias)) return error.BadAffine;
++        for (0..64) |j| {
++            const col = g * 64 + j;
++            const at = r * w.shape[w.rank - 1] + col / per_word;
++            const word = std.mem.readInt(u32, w.bytes[at * 4 ..][0..4], .little);
++            const q: f32 = @floatFromInt((word >> @intCast((col % per_word) * l.bits)) & mask);
++            out[r * l.cols + col] = bf16(q * scale + bias);
++        }
++    };
++    return out;
++}
++
++test "affine Q4/Q8 g64 decode preserves row grouping, low-bit-first words, negative scales and BF16 rounding" {
++    const T = struct { dtype: enum { u32, bf16, f16, f32 }, rank: u8 = 2, shape: [2]usize, bytes: []const u8 };
++    inline for (.{ 4, 8 }) |bits| {
++        var packed_words: [2 * 128 * bits / 32]u32 = @splat(0);
++        for (0..256) |i| packed_words[i / (32 / bits)] |= @as(u32, @intCast(i % (1 << bits))) << @intCast((i % (32 / bits)) * bits);
++        const scales = [_]u16{ 0x3f00, 0xbf00, 0x3f80, 0xbf80 };
++        const biases = [_]u16{ 0, 0x3f80, 0xc000, 0x4000 };
++        const w: T = .{ .dtype = .u32, .shape = .{ 2, 128 * bits / 32 }, .bytes = std.mem.sliceAsBytes(&packed_words) };
++        const s: T = .{ .dtype = .bf16, .shape = .{ 2, 2 }, .bytes = std.mem.sliceAsBytes(&scales) };
++        const b: T = .{ .dtype = .bf16, .shape = .{ 2, 2 }, .bytes = std.mem.sliceAsBytes(&biases) };
++        const decoded = try decode(std.testing.allocator, w, s, b);
++        defer std.testing.allocator.free(decoded);
++        for (decoded, 0..) |v, i| {
++            const q: f32 = @floatFromInt(i % (1 << bits));
++            const sc: f32 = @bitCast(@as(u32, scales[i / 64]) << 16);
++            const bi: f32 = @bitCast(@as(u32, biases[i / 64]) << 16);
++            try std.testing.expectEqual(bf16(q * sc + bi), v);
++        }
++        // DSA stores embed_q/unembed_out per head as rank 3, quantizing only the last axis.
++        const T3 = struct { dtype: @FieldType(T, "dtype"), rank: u8 = 3, shape: [3]usize, bytes: []const u8 };
++        const w3: T3 = .{ .dtype = .u32, .shape = .{ 1, 2, 128 * bits / 32 }, .bytes = w.bytes };
++        const s3: T3 = .{ .dtype = .bf16, .shape = .{ 1, 2, 2 }, .bytes = s.bytes };
++        const b3: T3 = .{ .dtype = .bf16, .shape = .{ 1, 2, 2 }, .bytes = b.bytes };
++        const decoded3 = try decode(std.testing.allocator, w3, s3, b3);
++        defer std.testing.allocator.free(decoded3);
++        try std.testing.expectEqualSlices(u16, decoded, decoded3);
++        var malformed3 = s3;
++        malformed3.shape[1] = 1;
++        try std.testing.expectError(error.BadAffine, layout(w3, malformed3, b3));
++        var bad = s;
++        bad.shape[1] = 1;
++        try std.testing.expectError(error.BadAffine, layout(w, bad, b));
++    }
++}
+diff --git a/zig/src/core/root.zig b/zig/src/core/root.zig
+index caac0deeb..368ff1969 100644
+--- a/zig/src/core/root.zig
++++ b/zig/src/core/root.zig
+@@ -13,6 +13,7 @@ pub const eaq_container = @import("eaq_container.zig");
+ pub const digest_cache = @import("digest_cache.zig");
+ pub const checkpoint_identity = @import("checkpoint_identity.zig");
+ pub const checkpoint_read_ahead = @import("checkpoint_read_ahead.zig");
++pub const mlx_affine = @import("mlx_affine.zig");
+ pub const checkpoint = @import("checkpoint.zig");
+ pub const checkpoint_fixture = @import("checkpoint_fixture.zig");
+ pub const exl3_load = @import("exl3_load.zig");
+diff --git a/zig/src/core/tfq3_format.zig b/zig/src/core/tfq3_format.zig
+new file mode 100644
+index 000000000..8fd0308f6
+--- /dev/null
++++ b/zig/src/core/tfq3_format.zig
+@@ -0,0 +1,73 @@
++//! TFQ3's on-disk records and wire constants, one copy for every backend; each backend keeps its checks and loaders.
++const std = @import("std");
++
++pub const magic_layer: u32 = 0x57504654; // "TFPW": layer_NN.tffpw and mtp_00.tffpw, routed experts
++pub const magic_nonmoe: u32 = 0x4E504654; // "TFPN": nonmoe.tffpw and dense shards
++pub const magic_tables: u32 = 0x33565750; // "PWV3": pw_v3_tables.bin
++pub const format_version: u32 = 3;
++/// The boundary a GPU section (scales, weights) starts on in a published file.
++pub const section_align: usize = 16384;
++/// The kernels' whole table: magic, version, six affine floats, padding, three LUTs and three c64 tables.
++pub const tables_bytes: usize = 10816;
++/// A published pw_v3_tables.bin: the table padded to one section.
++pub const tables_file_bytes: usize = 16384;
++
++/// A TFPW file's header: one layer's routed experts, their sections and the converter's tag.
++pub const LayerHeader = extern struct {
++    magic: u32,
++    version: u32,
++    layer_idx: u32,
++    num_experts: u32,
++    num_tensors: u32,
++    hidden_size: u32,
++    moe_inter: u32,
++    reserved0: u32,
++    raw_fp8_bytes: u64,
++    stream_words: u64,
++    scale_halfs: u64,
++    off_meta: u64,
++    off_scales: u64,
++    off_weights: u64,
++    reserved1: [4]u64,
++    meta_tag: [32]u8,
++};
++
++/// One routed expert's record in a TFPW file: its width and the gate, up and down offsets into both sections.
++pub const ExpertMeta = extern struct {
++    b_bits: u32,
++    heat_rank: u32,
++    gate_word_off: u64,
++    up_word_off: u64,
++    down_word_off: u64,
++    gate_sc_off: u32,
++    up_sc_off: u32,
++    down_sc_off: u32,
++    gate_snr_db: f32,
++    up_snr_db: f32,
++    down_snr_db: f32,
++    reserved: [2]u32,
++};
++
++/// A TFPN file's header: its dense tensor records and both sections' extents.
++pub const NonMoeHeader = extern struct {
++    magic: u32,
++    version: u32,
++    num_tensors: u32,
++    pad0: u32,
++    off_meta: u64,
++    off_scales: u64,
++    off_weights: u64,
++    total_scale_halfs: u64,
++    total_weight_words: u64,
++    pad1: u64,
++};
++
++comptime {
++    std.debug.assert(@sizeOf(LayerHeader) == 144);
++    std.debug.assert(@sizeOf(ExpertMeta) == 64);
++    std.debug.assert(@sizeOf(NonMoeHeader) == 64);
++}
++
++test {
++    _ = @import("tfq3_format_test.zig");
++}
+diff --git a/zig/src/core/tfq3_format_test.zig b/zig/src/core/tfq3_format_test.zig
+new file mode 100644
+index 000000000..dfb703e4e
+--- /dev/null
++++ b/zig/src/core/tfq3_format_test.zig
+@@ -0,0 +1,80 @@
++//! The TFQ3 records' bytes pinned field by field: offsets, sizes, alignment and a fixture each converter writes.
++const std = @import("std");
++const f = @import("tfq3_format.zig");
++const t = std.testing;
++
++const Field = struct { []const u8, usize, usize }; // name, byte offset, byte size
++
++fn expectLayout(comptime T: type, comptime fields: []const Field, size: usize, alignment: usize) !void {
++    try t.expectEqual(size, @sizeOf(T));
++    try t.expectEqual(alignment, @alignOf(T));
++    const info = @typeInfo(T).@"struct";
++    try t.expectEqual(fields.len, info.field_names.len);
++    inline for (fields, info.field_names, info.field_types) |want, name, ty| {
++        try t.expectEqualStrings(want[0], name);
++        try t.expectEqual(want[1], @offsetOf(T, want[0]));
++        try t.expectEqual(want[2], @sizeOf(ty));
++    }
++}
++
++test "TFQ3 format: every record's fields sit where main's three copies put them" {
++    try expectLayout(f.LayerHeader, &.{
++        .{ "magic", 0, 4 },          .{ "version", 4, 4 },       .{ "layer_idx", 8, 4 },    .{ "num_experts", 12, 4 },
++        .{ "num_tensors", 16, 4 },   .{ "hidden_size", 20, 4 },  .{ "moe_inter", 24, 4 },   .{ "reserved0", 28, 4 },
++        .{ "raw_fp8_bytes", 32, 8 }, .{ "stream_words", 40, 8 }, .{ "scale_halfs", 48, 8 }, .{ "off_meta", 56, 8 },
++        .{ "off_scales", 64, 8 },    .{ "off_weights", 72, 8 },  .{ "reserved1", 80, 32 },  .{ "meta_tag", 112, 32 },
++    }, 144, 8);
++    try expectLayout(f.ExpertMeta, &.{
++        .{ "b_bits", 0, 4 },         .{ "heat_rank", 4, 4 },    .{ "gate_word_off", 8, 8 }, .{ "up_word_off", 16, 8 },
++        .{ "down_word_off", 24, 8 }, .{ "gate_sc_off", 32, 4 }, .{ "up_sc_off", 36, 4 },    .{ "down_sc_off", 40, 4 },
++        .{ "gate_snr_db", 44, 4 },   .{ "up_snr_db", 48, 4 },   .{ "down_snr_db", 52, 4 },  .{ "reserved", 56, 8 },
++    }, 64, 8);
++    try expectLayout(f.NonMoeHeader, &.{
++        .{ "magic", 0, 4 },               .{ "version", 4, 4 },     .{ "num_tensors", 8, 4 },  .{ "pad0", 12, 4 },
++        .{ "off_meta", 16, 8 },           .{ "off_scales", 24, 8 }, .{ "off_weights", 32, 8 }, .{ "total_scale_halfs", 40, 8 },
++        .{ "total_weight_words", 48, 8 }, .{ "pad1", 56, 8 },
++    }, 64, 8);
++}
++
++test "TFQ3 format: the magics spell their file kinds and the sizes are the kernels' and converter's" {
++    try t.expectEqualStrings("TFPW", std.mem.asBytes(&std.mem.nativeToLittle(u32, f.magic_layer)));
++    try t.expectEqualStrings("TFPN", std.mem.asBytes(&std.mem.nativeToLittle(u32, f.magic_nonmoe)));
++    try t.expectEqualStrings("PWV3", std.mem.asBytes(&std.mem.nativeToLittle(u32, f.magic_tables)));
++    try t.expectEqual(@as(u32, 3), f.format_version);
++    try t.expectEqual(@as(usize, 16384), f.section_align);
++    try t.expectEqual(@as(usize, 10816), f.tables_bytes);
++    try t.expectEqual(@as(usize, 16384), f.tables_file_bytes);
++}
++
++/// A record filled with each field's own index, so any moved, resized or reordered field changes the bytes.
++fn numbered(comptime T: type) T {
++    var v = std.mem.zeroes(T);
++    const info = @typeInfo(T).@"struct";
++    inline for (info.field_names, info.field_types, 1..) |name, ty, i| switch (@typeInfo(ty)) {
++        .int => @field(v, name) = @intCast(i),
++        .float => @field(v, name) = @floatFromInt(i),
++        .array => @field(v, name) = @splat(@intCast(i)),
++        else => unreachable,
++    };
++    return v;
++}
++
++fn expectBytes(comptime T: type, want_hex: []const u8) !void {
++    const v = numbered(T);
++    var want: [@sizeOf(T)]u8 = undefined;
++    _ = try std.fmt.hexToBytes(&want, want_hex);
++    try t.expectEqualSlices(u8, &want, std.mem.asBytes(&v));
++}
++
++test "TFQ3 format: a numbered record of each kind serializes to main's bytes" {
++    try expectBytes(f.LayerHeader, "01000000" ++ "02000000" ++ "03000000" ++ "04000000" ++ "05000000" ++ "06000000" ++
++        "07000000" ++ "08000000" ++ "0900000000000000" ++ "0a00000000000000" ++ "0b00000000000000" ++
++        "0c00000000000000" ++ "0d00000000000000" ++ "0e00000000000000" ++
++        "0f000000000000000f000000000000000f000000000000000f00000000000000" ++
++        "1010101010101010101010101010101010101010101010101010101010101010");
++    try expectBytes(f.ExpertMeta, "01000000" ++ "02000000" ++ "0300000000000000" ++ "0400000000000000" ++
++        "0500000000000000" ++ "06000000" ++ "07000000" ++ "08000000" ++ "00001041" ++ "00002041" ++ "00003041" ++
++        "0c0000000c000000");
++    try expectBytes(f.NonMoeHeader, "01000000" ++ "02000000" ++ "03000000" ++ "04000000" ++ "0500000000000000" ++
++        "0600000000000000" ++ "0700000000000000" ++ "0800000000000000" ++ "0900000000000000" ++ "0a00000000000000");
++}
+diff --git a/zig/src/cuda/kernels.zig b/zig/src/cuda/kernels.zig
+index b31b4b414..045e6b5cb 100644
+--- a/zig/src/cuda/kernels.zig
++++ b/zig/src/cuda/kernels.zig
+@@ -107,6 +107,8 @@ pub const glm_dflash: []const u8 = if (available) &Blob("fatbin_glm_dflash").byt
+ pub const glm_kda: []const u8 = if (available) &Blob("fatbin_glm_kda").bytes else &.{};
+ pub const exl3_linear: []const u8 = if (available) &Blob("fatbin_exl3_linear").bytes else &.{};
+ pub const exl3_experts: []const u8 = if (available) &Blob("fatbin_exl3_experts").bytes else &.{};
++pub const tfq3: []const u8 = if (available) &Blob("fatbin_tfq3").bytes else &.{};
++pub const tfq3_moe: []const u8 = if (available) &Blob("fatbin_tfq3_moe").bytes else &.{};
+ pub const exl3_candidate: []const u8 = if (available) &Blob("fatbin_exl3_candidate").bytes else &.{};
+ pub const torch_argmax: []const u8 = if (available) &Blob("fatbin_torch_argmax").bytes else &.{};
+ pub const torch_topk: []const u8 = if (available) &Blob("fatbin_torch_topk").bytes else &.{};
+diff --git a/zig/src/cuda/root.zig b/zig/src/cuda/root.zig
+index b6476817f..25ec6c38b 100644
+--- a/zig/src/cuda/root.zig
++++ b/zig/src/cuda/root.zig
+@@ -78,6 +78,9 @@ pub const exl3_experts = @import("exl3_experts.zig");
+ pub const exl3_upload = @import("exl3_upload.zig");
+ pub const exl3_candidate = @import("exl3_candidate.zig");
+ pub const exl3_grouped = @import("exl3_grouped.zig");
++pub const tfq3 = @import("tfq3.zig");
++pub const tfq3_format = @import("tfq3_format.zig");
++pub const tfq3_partition = @import("tfq3_partition.zig");
+ 
+ pub const arena = @import("arena.zig");
+ pub const pack = @import("pack.zig");
+@@ -185,3 +188,5 @@ test {
+     _ = @import("graph_instantiate_failure_test.zig");
+ }
+ pub const qwen35_bf16_rows = @import("qwen35_bf16_rows.zig");
++
++test { _ = @import("tfq3_lifecycle_test.zig"); }
+diff --git a/zig/src/cuda/tfq3.zig b/zig/src/cuda/tfq3.zig
+new file mode 100644
+index 000000000..8dea705d7
+--- /dev/null
++++ b/zig/src/cuda/tfq3.zig
+@@ -0,0 +1,570 @@
++//! Shared CUDA TFQ3 (3/4/5-bit 2D-AffineCoset/half4 + 2D FWHT-128) dense & MoE runtime.
++const std = @import("std");
++const fmt = @import("tfq3_format.zig");
++const driver = @import("driver.zig");
++const module = @import("module.zig");
++const launch_ = @import("launch.zig");
++const stream_ = @import("stream.zig");
++const kernels = @import("kernels.zig");
++const memory = @import("memory.zig");
++
++const Driver = driver.Driver;
++const Module = module.Module;
++const Function = module.Function;
++const Stream = stream_.Stream;
++const DeviceBuffer = memory.DeviceBuffer;
++
++/// One dense / non-MoE TFQ3 matrix [n, k] on the device (from a `TFPN` shard).
++pub const DenseWeight = struct {
++    words: u64,
++    scales: u64,
++    tables: u64,
++    n: u32,
++    k: u32,
++    bits: u8,
++    sr_split: u32 = 0,
++    row_off: u32 = 0,
++
++    /// Output rows [from, from + count) as a 128-row-aligned view keeping exact row sign seeds.
++    pub fn sliceRows(w: DenseWeight, from: u32, count: u32) !DenseWeight {
++        if (from % 128 != 0 or count % 128 != 0 or count == 0 or @as(u64, from) + count > w.n) return error.Tfq3Shape;
++        const n_bc: u64 = w.k >> 7;
++        const w_off: u64 = @as(u64, from / 16) * n_bc * @as(u64, w.bits) * 2 * 32 * 4;
++        const s_off: u64 = @as(u64, from / 128) * n_bc * 2;
++        return .{
++            .words = w.words + w_off,
++            .scales = w.scales + s_off,
++            .tables = w.tables,
++            .n = count,
++            .k = w.k,
++            .bits = w.bits,
++            .sr_split = w.sr_split,
++            .row_off = w.row_off + from,
++        };
++    }
++};
++
++/// One routed MoE layer on the device (from a `TFPW` shard).
++pub const MoeLayer = struct {
++    weights: u64,
++    scales: u64,
++    metas: u64,
++    tables: u64,
++    experts: u32,
++    dims: u32,
++    inter: u32,
++    inter_offset: u32 = 0, // global FWHT row/sign coordinates of this TP cut
++};
++
++pub const OwnedMoeLayer = struct {
++    layer: MoeLayer,
++    w_buf: DeviceBuffer,
++    s_buf: DeviceBuffer,
++    m_buf: DeviceBuffer,
++
++    pub fn deinit(self: *OwnedMoeLayer) void {
++        self.m_buf.free();
++        self.s_buf.free();
++        self.w_buf.free();
++    }
++};
++
++/// Compiled TFQ3 dense + MoE CUDA modules and preallocated scratch (CUDA-graph safe).
++pub const Kernels = struct {
++    d: *const Driver,
++    mod_dense: Module,
++    mod_moe: Module,
++    fwht_x: Function,
++    fwht_y: Function,
++    wmma_sk8: [3]Function, // 3b, 4b, 5b: split-K=8 BM=16 (all widths, fixed reduction order)
++    wmma_fused: [3]Function, // 3b, 4b, 5b: fused BM=16 (wide N, small K, rows < 48)
++    wmma_prefill64: [3]Function, // 3b, 4b, 5b: fused BM=64, BN=128 Tensor Core prefill (rows >= 48)
++    moe_gu: Function,
++    moe_gu_softcap: Function,
++    moe_down: Function,
++    xrot: ?DeviceBuffer = null,
++    xrot_elems: usize = 0,
++    yr: ?DeviceBuffer = null,
++    yr_elems: usize = 0,
++    act_rot: ?DeviceBuffer = null,
++    act_rot_elems: usize = 0,
++
++    pub fn load(d: *const Driver) !Kernels {
++        if (!kernels.available) return error.BuiltWithoutKernels;
++        var mod_dense = try Module.load(d, kernels.tfq3);
++        errdefer mod_dense.unload();
++        var mod_moe = try Module.load(d, kernels.tfq3_moe);
++        errdefer mod_moe.unload();
++        var k: Kernels = .{
++            .d = d,
++            .mod_dense = mod_dense,
++            .mod_moe = mod_moe,
++            .fwht_x = try mod_dense.function("tf_tfq3_fwht_x"),
++            .fwht_y = try mod_dense.function("tf_tfq3_fwht_y"),
++            .wmma_sk8 = undefined,
++            .wmma_fused = undefined,
++            .wmma_prefill64 = undefined,
++            .moe_gu = try mod_moe.function("tf_tfq3_moe_gu_swiglu"),
++            .moe_gu_softcap = try mod_moe.function("tf_tfq3_moe_gu_softcap"),
++            .moe_down = try mod_moe.function("tf_tfq3_moe_down"),
++        };
++        inline for ([_]u8{ 3, 4, 5 }, 0..) |b, i| {
++            const sb = std.fmt.comptimePrint("{d}b", .{b});
++            k.wmma_sk8[i] = try mod_dense.function("tf_tfq3_wmma_sk8_" ++ sb);
++            k.wmma_fused[i] = try mod_dense.function("tf_tfq3_wmma_fused_" ++ sb);
++            k.wmma_prefill64[i] = try mod_dense.function("tf_tfq3_wmma_prefill64_" ++ sb);
++        }
++        return k;
++    }
++
++    /// Preallocates rotation and split-K scratch before any CUDA graph capture.
++    pub fn reserve(k: *Kernels, max_xrot_elems: usize, max_yr_elems: usize, max_act_rot_elems: usize) !void {
++        var x = if (max_xrot_elems > k.xrot_elems) try DeviceBuffer.alloc(k.d, try std.math.mul(usize, max_xrot_elems, 2)) else null;
++        errdefer if (x) |*v| v.free();
++        var y = if (max_yr_elems > k.yr_elems) try DeviceBuffer.alloc(k.d, try std.math.mul(usize, max_yr_elems, 4)) else null;
++        errdefer if (y) |*v| v.free();
++        var a = if (max_act_rot_elems > k.act_rot_elems) try DeviceBuffer.alloc(k.d, try std.math.mul(usize, max_act_rot_elems, 2)) else null;
++        errdefer if (a) |*v| v.free();
++        if (x) |v| {
++            if (k.xrot) |*old| old.free();
++            k.xrot = v;
++            k.xrot_elems = max_xrot_elems;
++        }
++        if (y) |v| {
++            if (k.yr) |*old| old.free();
++            k.yr = v;
++            k.yr_elems = max_yr_elems;
++        }
++        if (a) |v| {
++            if (k.act_rot) |*old| old.free();
++            k.act_rot = v;
++            k.act_rot_elems = max_act_rot_elems;
++        }
++    }
++
++    pub fn unload(k: *Kernels) void {
++        if (k.act_rot) |*b| b.free();
++        if (k.yr) |*b| b.free();
++        if (k.xrot) |*b| b.free();
++        k.mod_moe.unload();
++        k.mod_dense.unload();
++        k.* = undefined;
++    }
++
++    fn bitIndex(bits: u8) !usize {
++        return switch (bits) {
++            3 => 0,
++            4 => 1,
++            5 => 2,
++            else => error.Tfq3Bits,
++        };
++    }
++
++    /// A weight's reduction order is independent of decode window and prompt chunk width.
++    pub fn densePlan(k: *const Kernels, w: DenseWeight) !struct { split: bool, cap: usize } {
++        const n_bc = w.k >> 7;
++        const split = k.yr != null and w.n <= 34816 and n_bc >= 8 and n_bc % 8 == 0;
++        const yr_rows = if (k.yr != null) k.yr_elems / (@as(usize, w.n) * 8) else 0;
++        const cap = @min(if (split) @min(yr_rows, @as(usize, 64)) else @as(usize, 512), k.xrot_elems / w.k);
++        if (cap == 0) return error.Tfq3ScratchNotReserved;
++        return .{ .split = split, .cap = cap };
++    }
++
++    /// Dense projection: `out[rows, ldo] = x[rows, ldx] @ W^T` (bf16 or fp32 output).
++    pub fn dense(k: *const Kernels, stream: Stream, w: DenseWeight, x: u64, ldx: usize, out: u64, ldo: usize, rows: usize, out_f32: bool) !void {
++        if (rows == 0 or w.n == 0 or w.k == 0 or w.n % 128 != 0 or w.k % 128 != 0 or ldx < w.k or ldo < w.n) return error.Tfq3Shape;
++        const xrot = k.xrot orelse return error.Tfq3ScratchNotReserved;
++        const bi = try bitIndex(w.bits);
++        const out_elem: usize = if (out_f32) 4 else 2;
++        const f32_flag: u32 = @intFromBool(out_f32);
++        const n_bc: u32 = w.k >> 7;
++        const plan = try k.densePlan(w);
++        const use_sk8 = plan.split;
++        const cap_rows = plan.cap;
++
++        var done: usize = 0;
++        while (done < rows) {
++            const take: usize = @min(rows - done, cap_rows);
++            const x_off = x + done * ldx * 2;
++            const y_off = out + done * ldo * out_elem;
++            {
++                var a: launch_.Args = .{};
++                a.add(x_off);
++                a.add(xrot.ptr);
++                a.add(w.k);
++                a.add(@as(u32, @intCast(ldx)));
++                try launch_.launch(k.fwht_x, .{ .grid = .{ .x = n_bc, .y = @intCast(take) }, .block = .{ .x = 32 } }, stream, &a);
++            }
++            if (use_sk8) {
++                const yr = k.yr.?.ptr;
++                var a: launch_.Args = .{};
++                a.add(w.words);
++                a.add(w.scales);
++                a.add(w.tables);
++                a.add(xrot.ptr);
++                a.add(yr);
++                a.add(@as(u32, @intCast(take)));
++                a.add(w.n);
++                a.add(w.k);
++                try launch_.launch(k.wmma_sk8[bi], .{ .grid = .{ .x = w.n / 64, .y = 8, .z = @intCast((take + 15) / 16) }, .block = .{ .x = 128 } }, stream, &a);
++
++                var b: launch_.Args = .{};
++                b.add(yr);
++                b.add(y_off);
++                b.add(@as(u32, @intCast(take)));
++                b.add(w.n);
++                b.add(@as(u32, @intCast(ldo)));
++                b.add(w.sr_split);
++                b.add(w.row_off);
++                b.add(@as(u32, 8));
++                b.add(f32_flag);
++                try launch_.launch(k.fwht_y, .{ .grid = .{ .x = w.n / 128, .y = @intCast(take) }, .block = .{ .x = 32 } }, stream, &b);
++            } else {
++                var a: launch_.Args = .{};
++                a.add(w.words);
++                a.add(w.scales);
++                a.add(w.tables);
++                a.add(xrot.ptr);
++                a.add(y_off);
++                a.add(@as(u32, @intCast(take)));
++                a.add(w.k);
++                a.add(@as(u32, @intCast(ldo)));
++                a.add(w.sr_split);
++                a.add(w.row_off);
++                a.add(f32_flag);
++                if (take >= 48) {
++                    try launch_.launch(k.wmma_prefill64[bi], .{ .grid = .{ .x = w.n / 128, .y = @intCast((take + 63) / 64) }, .block = .{ .x = 256 } }, stream, &a);
++                } else {
++                    try launch_.launch(k.wmma_fused[bi], .{ .grid = .{ .x = w.n / 128, .y = @intCast((take + 15) / 16) }, .block = .{ .x = 256 } }, stream, &a);
++                }
++            }
++            done += take;
++        }
++    }
++
++    /// Tiled Tensor Core prompt prefill (`BM=64, BN=128`, 4x weight reuse, zero split-K `yr` global traffic).
++    pub fn densePrompt(k: *const Kernels, stream: Stream, w: DenseWeight, x: u64, ldx: usize, out: u64, ldo: usize, rows: usize, out_f32: bool) !void {
++        if (rows == 0 or w.n == 0 or w.k == 0 or w.n % 128 != 0 or w.k % 128 != 0 or ldx < w.k or ldo < w.n) return error.Tfq3Shape;
++        const xrot = k.xrot orelse return error.Tfq3ScratchNotReserved;
++        const bi = try bitIndex(w.bits);
++        const out_elem: usize = if (out_f32) 4 else 2;
++        const f32_flag: u32 = @intFromBool(out_f32);
++        const n_bc: u32 = w.k >> 7;
++        const cap_rows: usize = @min(@as(usize, 512), k.xrot_elems / w.k);
++        if (cap_rows == 0) return error.Tfq3ScratchNotReserved;
++
++        var done: usize = 0;
++        while (done < rows) {
++            const take: usize = @min(rows - done, cap_rows);
++            const x_off = x + done * ldx * 2;
++            const y_off = out + done * ldo * out_elem;
++            {
++                var a: launch_.Args = .{};
++                a.add(x_off);
++                a.add(xrot.ptr);
++                a.add(w.k);
++                a.add(@as(u32, @intCast(ldx)));
++                try launch_.launch(k.fwht_x, .{ .grid = .{ .x = n_bc, .y = @intCast(take) }, .block = .{ .x = 32 } }, stream, &a);
++            }
++            {
++                var a: launch_.Args = .{};
++                a.add(w.words);
++                a.add(w.scales);
++                a.add(w.tables);
++                a.add(xrot.ptr);
++                a.add(y_off);
++                a.add(@as(u32, @intCast(take)));
++                a.add(w.k);
++                a.add(@as(u32, @intCast(ldo)));
++                a.add(w.sr_split);
++                a.add(w.row_off);
++                a.add(f32_flag);
++                if (take > 16) {
++                    try launch_.launch(k.wmma_prefill64[bi], .{ .grid = .{ .x = w.n / 128, .y = @intCast((take + 63) / 64) }, .block = .{ .x = 256 } }, stream, &a);
++                } else {
++                    try launch_.launch(k.wmma_fused[bi], .{ .grid = .{ .x = w.n / 128, .y = @intCast((take + 15) / 16) }, .block = .{ .x = 256 } }, stream, &a);
++                }
++            }
++            done += take;
++        }
++    }
++
++    const MoeAct = union(enum) {
++        swiglu: struct { lim: f32, act_mode: u32 },
++        softcap: struct { gate_cap: f32, up_cap: f32 },
++    };
++
++    /// Routed MoE projection for `rows` tokens × `top_k` picks (supports mixed 3b/4b/5b per expert).
++    pub fn moe(k: *const Kernels, stream: Stream, l: MoeLayer, x: u64, x_stride: usize, picks: u64, pick_stride: u32, ey: u64, out_slot_stride: u32, rows: usize, top_k: u32, lim: f32, act_mode: u32, out_f32: bool) !void {
++        return k.moeDispatch(stream, l, x, x_stride, picks, pick_stride, ey, out_slot_stride, rows, top_k, .{ .swiglu = .{ .lim = lim, .act_mode = act_mode } }, out_f32);
++    }
++
++    /// Routed MoE projection using Inkling-2 softcapped SwiGLU (`gate_cap`, `up_cap`).
++    pub fn moeSoftcap(k: *const Kernels, stream: Stream, l: MoeLayer, x: u64, x_stride: usize, picks: u64, pick_stride: u32, ey: u64, out_slot_stride: u32, rows: usize, top_k: u32, gate_cap: f32, up_cap: f32, out_f32: bool) !void {
++        return k.moeDispatch(stream, l, x, x_stride, picks, pick_stride, ey, out_slot_stride, rows, top_k, .{ .softcap = .{ .gate_cap = gate_cap, .up_cap = up_cap } }, out_f32);
++    }
++
++    fn moeDispatch(k: *const Kernels, stream: Stream, l: MoeLayer, x: u64, x_stride: usize, picks: u64, pick_stride: u32, ey: u64, out_slot_stride: u32, rows: usize, top_k: u32, act: MoeAct, out_f32: bool) !void {
++        if (rows == 0 or top_k == 0 or l.dims % 128 != 0 or l.inter % 128 != 0) return error.Tfq3Shape;
++        const xrot = k.xrot orelse return error.Tfq3ScratchNotReserved;
++        const act_rot = k.act_rot orelse return error.Tfq3ScratchNotReserved;
++        const cap_rows: usize = @min(k.xrot_elems / l.dims, k.act_rot_elems / (@as(usize, top_k) * l.inter));
++        if (cap_rows == 0) return error.Tfq3ScratchNotReserved;
++        const ey_elem: usize = if (out_f32) 4 else 2;
++        var done: usize = 0;
++        while (done < rows) {
++            const take: usize = @min(rows - done, cap_rows);
++            const x_off = x + done * x_stride * 2;
++            const p_off = picks + done * @as(usize, pick_stride) * 4;
++            const ey_off = ey + done * @as(usize, out_slot_stride) * l.dims * ey_elem;
++            {
++                var a: launch_.Args = .{};
++                a.add(x_off);
++                a.add(xrot.ptr);
++                a.add(l.dims);
++                a.add(@as(u32, @intCast(x_stride)));
++                try launch_.launch(k.fwht_x, .{ .grid = .{ .x = l.dims >> 7, .y = @intCast(take) }, .block = .{ .x = 32 } }, stream, &a);
++            }
++            {
++                var a: launch_.Args = .{};
++                a.add(l.weights);
++                a.add(l.scales);
++                a.add(l.metas);
++                a.add(l.tables);
++                a.add(xrot.ptr);
++                a.add(p_off);
++                a.add(act_rot.ptr);
++                a.add(l.dims);
++                a.add(l.inter);
++                a.add(l.experts);
++                a.add(top_k);
++                a.add(pick_stride);
++                const gu_fn = switch (act) {
++                    .swiglu => |sw| blk: {
++                        a.add(sw.lim);
++                        a.add(sw.act_mode);
++                        break :blk k.moe_gu;
++                    },
++                    .softcap => |sc| blk: {
++                        a.add(sc.gate_cap);
++                        a.add(sc.up_cap);
++                        break :blk k.moe_gu_softcap;
++                    },
++                };
++                a.add(l.inter_offset);
++                try launch_.launch(gu_fn, .{ .grid = .{ .x = l.inter / 128, .y = @intCast(take * top_k) }, .block = .{ .x = 256 } }, stream, &a);
++            }
++            {
++                var a: launch_.Args = .{};
++                a.add(l.weights);
++                a.add(l.scales);
++                a.add(l.metas);
++                a.add(l.tables);
++                a.add(act_rot.ptr);
++                a.add(p_off);
++                a.add(ey_off);
++                a.add(l.dims);
++                a.add(l.inter);
++                a.add(l.experts);
++                a.add(top_k);
++                a.add(pick_stride);
++                a.add(out_slot_stride);
++                a.add(@as(u32, @intFromBool(out_f32)));
++                try launch_.launch(k.moe_down, .{ .grid = .{ .x = l.dims / 128, .y = @intCast(take * top_k) }, .block = .{ .x = 256 } }, stream, &a);
++            }
++            done += take;
++        }
++    }
++};
++
++/// Uploads validated `dir/pw_v3_tables.bin` to device memory.
++pub fn uploadTables(gpa: std.mem.Allocator, io: std.Io, d: *const Driver, dir: []const u8) !DeviceBuffer {
++    const path = try std.fs.path.join(gpa, &.{ dir, "pw_v3_tables.bin" });
++    defer gpa.free(path);
++    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 10));
++    defer gpa.free(bytes);
++    try fmt.validateTables(bytes);
++    return DeviceBuffer.fromHost(d, bytes);
++}
++
++/// Uploads one validated `TFPW` MoE layer file to device memory.
++pub fn uploadTfpwLayer(
++    io: std.Io,
++    d: *const Driver,
++    path: []const u8,
++    tables_ptr: u64,
++    expect_experts: ?u32,
++    expect_hidden: ?u32,
++    expect_inter: ?u32,
++    expect_layer: ?u32,
++) !OwnedMoeLayer {
++    var f = try std.Io.Dir.cwd().openFile(io, path, .{});
++    defer f.close(io);
++    const stat = try f.stat(io);
++    const len: usize = std.math.cast(usize, stat.size) orelse return error.InvalidTfq3Shard;
++    var map = try std.Io.File.MemoryMap.create(io, f, .{ .len = len, .protection = .{ .read = true, .write = false }, .populate = false });
++    defer map.destroy(io);
++    const mapped = map.memory;
++    const parsed = try fmt.validateTfpw(mapped, expect_experts, expect_hidden, expect_inter, expect_layer);
++    const h = parsed.header;
++    const meta_slice = mapped[@intCast(h.off_meta)..][0 .. @as(usize, h.num_experts) * @sizeOf(fmt.TfpwExpertMeta)];
++    const sc_slice = mapped[@intCast(h.off_scales)..][0 .. @as(usize, @intCast(h.scale_halfs)) * 2];
++    const w_slice = mapped[@intCast(h.off_weights)..][0 .. @as(usize, @intCast(h.stream_words)) * 4];
++    var m_buf = try DeviceBuffer.fromHost(d, meta_slice);
++    errdefer m_buf.free();
++    var s_buf = try DeviceBuffer.fromHost(d, sc_slice);
++    errdefer s_buf.free();
++    const w_buf = try DeviceBuffer.fromHost(d, w_slice);
++    return .{
++        .layer = .{
++            .weights = w_buf.ptr,
++            .scales = s_buf.ptr,
++            .metas = m_buf.ptr,
++            .tables = tables_ptr,
++            .experts = h.num_experts,
++            .dims = h.hidden_size,
++            .inter = h.moe_inter,
++        },
++        .w_buf = w_buf,
++        .s_buf = s_buf,
++        .m_buf = m_buf,
++    };
++}
++
++/// Collection of `TFPN` dense shards uploaded to device memory with O(1) tensor lookup by name.
++pub const TfpnStore = struct {
++    gpa: std.mem.Allocator,
++    tables: DeviceBuffer,
++    owns_tables: bool = true,
++    buffers: std.ArrayList(DeviceBuffer) = .empty,
++    tensors: std.StringHashMapUnmanaged(DenseWeight) = .empty,
++    bytes: usize = 0,
++
++    pub fn loadDir(gpa: std.mem.Allocator, io: std.Io, d: *const Driver, dir: []const u8, prefix: []const u8) !TfpnStore {
++        const paths = try fmt.listShards(gpa, io, dir, prefix);
++        defer fmt.freePaths(gpa, paths);
++        if (paths.len == 0) return error.InvalidTfq3Shard;
++
++        const tables = try uploadTables(gpa, io, d, dir);
++        var store: TfpnStore = .{ .gpa = gpa, .tables = tables, .owns_tables = true, .bytes = tables.len };
++        errdefer store.deinit();
++        for (paths) |path| try store.addFile(io, d, path);
++        return store;
++    }
++
++    pub fn loadFile(gpa: std.mem.Allocator, io: std.Io, d: *const Driver, dir: []const u8, file: []const u8) !TfpnStore {
++        const path = try std.fs.path.join(gpa, &.{ dir, file });
++        defer gpa.free(path);
++        const tables = try uploadTables(gpa, io, d, dir);
++        var store: TfpnStore = .{ .gpa = gpa, .tables = tables, .owns_tables = true, .bytes = tables.len };
++        errdefer store.deinit();
++        try store.addFile(io, d, path);
++        return store;
++    }
++
++    /// Loads one `TFPN` shard sharing a caller-owned `pw_v3_tables.bin` device buffer.
++    pub fn loadFileWithTables(gpa: std.mem.Allocator, io: std.Io, d: *const Driver, dir: []const u8, file: []const u8, tables_ptr: u64) !TfpnStore {
++        const path = try std.fs.path.join(gpa, &.{ dir, file });
++        defer gpa.free(path);
++        var store: TfpnStore = .{
++            .gpa = gpa,
++            .tables = .{ .d = d, .ptr = tables_ptr, .len = fmt.tables_file_bytes },
++            .owns_tables = false,
++            .bytes = 0,
++        };
++        errdefer store.deinit();
++        try store.addFile(io, d, path);
++        return store;
++    }
++
++    pub fn addFile(store: *TfpnStore, io: std.Io, d: *const Driver, path: []const u8) !void {
++        var f = try std.Io.Dir.cwd().openFile(io, path, .{});
++        defer f.close(io);
++        const stat = try f.stat(io);
++        const len: usize = std.math.cast(usize, stat.size) orelse return error.InvalidTfq3Shard;
++        var map = try std.Io.File.MemoryMap.create(io, f, .{ .len = len, .protection = .{ .read = true, .write = false }, .populate = false });
++        defer map.destroy(io);
++        const mapped = map.memory;
++        var bad_name: []const u8 = "";
++        const parsed = fmt.validateTfpnNamed(mapped, &bad_name) catch |err| {
++            if (err == error.MisalignedTfq3Tensor) std.log.err("TFQ3 tensor {s}: word_off must be a multiple of 4", .{bad_name});
++            return err;
++        };
++        const h = parsed.header;
++        const sc_slice = mapped[@intCast(h.off_scales)..][0 .. @as(usize, @intCast(h.total_scale_halfs)) * 2];
++        const w_slice = mapped[@intCast(h.off_weights)..][0 .. @as(usize, @intCast(h.total_weight_words)) * 4];
++        var incoming: std.StringHashMapUnmanaged(DenseWeight) = .empty;
++        defer {
++            var it = incoming.keyIterator();
++            while (it.next()) |key| store.gpa.free(key.*);
++            incoming.deinit(store.gpa);
++        }
++        for (parsed.metas) |m| {
++            const name = fmt.canonicalName(m.nameSlice());
++            if (store.tensors.contains(name) or incoming.contains(name)) return error.DuplicateTfq3Tensor;
++            const owned = try store.gpa.dupe(u8, name);
++            errdefer store.gpa.free(owned);
++            try incoming.put(store.gpa, owned, .{
++                .words = m.word_off * 4,
++                .scales = @as(u64, m.sc_off) * 2,
++                .tables = store.tables.ptr,
++                .n = m.r,
++                .k = m.c,
++                .bits = @intCast(m.b_bits),
++            });
++        }
++        try store.buffers.ensureUnusedCapacity(store.gpa, 2);
++        try store.tensors.ensureUnusedCapacity(store.gpa, incoming.count());
++        const added_bytes = try std.math.add(usize, sc_slice.len, w_slice.len);
++        const total_bytes = try std.math.add(usize, store.bytes, added_bytes);
++        var s_buf = try DeviceBuffer.fromHost(d, sc_slice);
++        errdefer s_buf.free();
++        var w_buf = try DeviceBuffer.fromHost(d, w_slice);
++        errdefer w_buf.free();
++        // No fallible operation follows the ownership transfer.
++        store.buffers.appendAssumeCapacity(s_buf);
++        store.buffers.appendAssumeCapacity(w_buf);
++        var it = incoming.iterator();
++        while (it.next()) |entry| {
++            var w = entry.value_ptr.*;
++            w.words += w_buf.ptr;
++            w.scales += s_buf.ptr;
++            store.tensors.putAssumeCapacityNoClobber(entry.key_ptr.*, w);
++        }
++        incoming.clearRetainingCapacity();
++        store.bytes = total_bytes;
++    }
++
++    pub fn find(store: *const TfpnStore, name: []const u8) ?DenseWeight {
++        return store.tensors.get(fmt.canonicalName(name));
++    }
++
++    pub fn findChecked(store: *const TfpnStore, name: []const u8, n: usize, k: usize) !DenseWeight {
++        const w = store.find(name) orelse return error.MissingTfq3Tensor;
++        if (w.n != n or w.k != k) return error.Tfq3Shape;
++        return w;
++    }
++
++    pub fn deinit(store: *TfpnStore) void {
++        var it = store.tensors.keyIterator();
++        while (it.next()) |k| store.gpa.free(k.*);
++        store.tensors.deinit(store.gpa);
++        for (store.buffers.items) |*b| b.free();
++        store.buffers.deinit(store.gpa);
++        if (store.owns_tables) store.tables.free();
++    }
++};
++
++test "DenseWeight.sliceRows preserves alignment and computes exact word and scale offsets" {
++    const base: DenseWeight = .{ .words = 0x10000, .scales = 0x20000, .tables = 0x30000, .n = 248320, .k = 5120, .bits = 4 };
++    const first = try base.sliceRows(0, 98304);
++    try std.testing.expectEqual(@as(u32, 98304), first.n);
++    try std.testing.expectEqual(@as(u32, 0), first.row_off);
++    try std.testing.expectEqual(base.words, first.words);
++    const tail = try base.sliceRows(247936, 384);
++    try std.testing.expectEqual(@as(u32, 384), tail.n);
++    try std.testing.expectEqual(@as(u32, 247936), tail.row_off);
++    try std.testing.expectEqual(base.scales + @as(u64, 247936 / 128) * (5120 / 128) * 2, tail.scales);
++    try std.testing.expectError(error.Tfq3Shape, base.sliceRows(64, 128));
++    try std.testing.expectError(error.Tfq3Shape, base.sliceRows(248320, 128));
++}
+diff --git a/zig/src/cuda/tfq3_format.zig b/zig/src/cuda/tfq3_format.zig
+new file mode 100644
+index 000000000..482b4db78
+--- /dev/null
++++ b/zig/src/cuda/tfq3_format.zig
+@@ -0,0 +1,331 @@
++//! Shared TFQ3 binary format headers, validators, and directory discovery (PWV3, TFPN, TFPW v3).
++const std = @import("std");
++
++const format = @import("tfq3_format");
++
++pub const magic_tables = format.magic_tables;
++pub const magic_tfpn = format.magic_nonmoe;
++pub const magic_tfpw = format.magic_layer;
++pub const format_version = format.format_version;
++pub const section_align: u64 = format.section_align;
++pub const tables_min_bytes = format.tables_bytes;
++pub const tables_file_bytes = format.tables_file_bytes;
++
++pub const TfpnHeader = format.NonMoeHeader;
++
++pub const TfpnTensorMeta = extern struct {
++    name: [80]u8,
++    r: u32,
++    c: u32,
++    b_bits: u32,
++    sc_off: u32,
++    word_off: u64,
++    word_count: u64,
++    snr_db: f32,
++    pad: [3]u32,
++
++    pub fn nameSlice(self: *align(1) const TfpnTensorMeta) []const u8 {
++        const end = std.mem.indexOfScalar(u8, &self.name, 0) orelse self.name.len;
++        return self.name[0..end];
++    }
++};
++
++pub const TfpwHeader = format.LayerHeader;
++pub const TfpwExpertMeta = format.ExpertMeta;
++
++comptime {
++    if (@sizeOf(TfpnTensorMeta) != 128) @compileError("TfpnTensorMeta must be 128 bytes");
++}
++
++pub fn validBits(bits: u32) bool {
++    return bits == 3 or bits == 4 or bits == 5;
++}
++
++pub fn tensorWords(r: u32, c: u32, bits: u32) u64 {
++    return @as(u64, r / 16) * @as(u64, c / 128) * @as(u64, bits * 2) * 32;
++}
++
++pub fn tensorScales(r: u32, c: u32) u64 {
++    return @as(u64, r / 128) * @as(u64, c / 128);
++}
++
++/// Strips HF/MLX namespace prefixes so tensor lookups match across layouts.
++pub fn canonicalName(name: []const u8) []const u8 {
++    var s = name;
++    if (std.mem.startsWith(u8, s, "language_model.")) s = s["language_model.".len..];
++    if (std.mem.startsWith(u8, s, "model.language_model.")) s = s["model.language_model.".len..];
++    if (std.mem.startsWith(u8, s, "model.")) s = s["model.".len..];
++    return s;
++}
++
++/// Validates a `pw_v3_tables.bin` buffer (magic, version, minimum active length, finite header scales and LUTs).
++pub fn validateTables(bytes: []const u8) !void {
++    if (bytes.len < tables_min_bytes) return error.InvalidTfq3Tables;
++    const magic = std.mem.readInt(u32, bytes[0..4], .little);
++    const ver = std.mem.readInt(u32, bytes[4..8], .little);
++    if (magic != magic_tables or ver != format_version) return error.InvalidTfq3Tables;
++    for (0..6) |i| {
++        const v: f32 = @bitCast(std.mem.readInt(u32, bytes[8 + i * 4 ..][0..4], .little));
++        if (!std.math.isFinite(v)) return error.InvalidTfq3Tables;
++    }
++    var at: usize = 64;
++    while (at < tables_min_bytes) : (at += 2) {
++        if ((std.mem.readInt(u16, bytes[at..][0..2], .little) & 0x7c00) == 0x7c00) return error.InvalidTfq3Tables;
++    }
++}
++
++/// Validates a `TFPN` shard header and all tensor descriptors against `file_len`.
++pub const DenseShard = struct { header: TfpnHeader, metas: []align(1) const TfpnTensorMeta };
++
++pub fn validateTfpn(bytes: []const u8) !DenseShard {
++    return validateTfpnNamed(bytes, null);
++}
++
++/// On alignment failure, bad_name borrows the offending descriptor in bytes; the caller keeps bytes alive.
++pub fn validateTfpnNamed(bytes: []const u8, bad_name: ?*[]const u8) !DenseShard {
++    if (bytes.len < @sizeOf(TfpnHeader)) return error.InvalidTfq3Shard;
++    const h: TfpnHeader = std.mem.bytesToValue(TfpnHeader, bytes[0..@sizeOf(TfpnHeader)]);
++    if (h.magic != magic_tfpn or h.version != format_version) return error.InvalidTfq3Shard;
++    if ((h.off_scales % section_align) != 0 or (h.off_weights % section_align) != 0) return error.InvalidTfq3Shard;
++    const meta_bytes = try std.math.mul(u64, h.num_tensors, @sizeOf(TfpnTensorMeta));
++    const meta_end = try std.math.add(u64, h.off_meta, meta_bytes);
++    const sc_bytes = try std.math.mul(u64, h.total_scale_halfs, 2);
++    const sc_end = try std.math.add(u64, h.off_scales, sc_bytes);
++    const w_bytes = try std.math.mul(u64, h.total_weight_words, 4);
++    const w_end = try std.math.add(u64, h.off_weights, w_bytes);
++    if (h.off_meta < @sizeOf(TfpnHeader) or meta_end > h.off_scales or sc_end > h.off_weights or w_end > bytes.len) {
++        return error.InvalidTfq3Shard;
++    }
++    const raw_meta = bytes[@intCast(h.off_meta)..@intCast(meta_end)];
++    const metas: []align(1) const TfpnTensorMeta = std.mem.bytesAsSlice(TfpnTensorMeta, raw_meta);
++    if ((h.pad0 & 0x1) != 0) {
++        var hasher = std.hash.XxHash64.init(0);
++        hasher.update(raw_meta);
++        hasher.update(bytes[@intCast(h.off_scales)..@intCast(sc_end)]);
++        hasher.update(bytes[@intCast(h.off_weights)..@intCast(w_end)]);
++        if (hasher.final() != h.pad1) return error.Tfq3ChecksumMismatch;
++    }
++    for (metas) |*m| {
++        if (!validBits(m.b_bits) or m.r == 0 or m.c == 0 or (m.r % 128) != 0 or (m.c % 128) != 0) return error.InvalidTfq3Shard;
++        if (m.b_bits == 4 and m.word_off % 4 != 0) {
++            if (bad_name) |name| name.* = m.nameSlice();
++            return error.MisalignedTfq3Tensor;
++        }
++        const ew = tensorWords(m.r, m.c, m.b_bits);
++        const es = tensorScales(m.r, m.c);
++        const w_last = std.math.add(u64, m.word_off, m.word_count) catch return error.InvalidTfq3Shard;
++        const s_last = std.math.add(u64, m.sc_off, es) catch return error.InvalidTfq3Shard;
++        if (m.word_count != ew or w_last > h.total_weight_words or s_last > h.total_scale_halfs) return error.InvalidTfq3Shard;
++    }
++    return .{ .header = h, .metas = metas };
++}
++
++/// Validates a `TFPW` MoE layer shard header and all expert descriptors against `file_len` and expected shape.
++pub fn validateTfpw(bytes: []const u8, expect_experts: ?u32, expect_hidden: ?u32, expect_inter: ?u32, expect_layer: ?u32) !struct { header: TfpwHeader, metas: []align(1) const TfpwExpertMeta } {
++    if (bytes.len < @sizeOf(TfpwHeader)) return error.InvalidTfq3Shard;
++    const h: TfpwHeader = std.mem.bytesToValue(TfpwHeader, bytes[0..@sizeOf(TfpwHeader)]);
++    if (h.magic != magic_tfpw or h.version != format_version) return error.InvalidTfq3Shard;
++    if (expect_layer) |layer| if (h.layer_idx != layer) return error.Tfq3LayerMismatch;
++    if (h.num_experts == 0 or h.hidden_size == 0 or h.moe_inter == 0 or (h.hidden_size % 128) != 0 or (h.moe_inter % 128) != 0) return error.InvalidTfq3Shard;
++    if (expect_experts) |e| if (h.num_experts != e) return error.InvalidTfq3Shard;
++    if (expect_hidden) |d| if (h.hidden_size != d) return error.InvalidTfq3Shard;
++    if (expect_inter) |i| if (h.moe_inter != i) return error.InvalidTfq3Shard;
++    if ((h.off_scales % section_align) != 0 or (h.off_weights % section_align) != 0) return error.InvalidTfq3Shard;
++    const meta_bytes = try std.math.mul(u64, h.num_experts, @sizeOf(TfpwExpertMeta));
++    const meta_end = try std.math.add(u64, h.off_meta, meta_bytes);
++    const sc_bytes = try std.math.mul(u64, h.scale_halfs, 2);
++    const sc_end = try std.math.add(u64, h.off_scales, sc_bytes);
++    const w_bytes = try std.math.mul(u64, h.stream_words, 4);
++    const w_end = try std.math.add(u64, h.off_weights, w_bytes);
++    if (h.off_meta < @sizeOf(TfpwHeader) or meta_end > h.off_scales or sc_end > h.off_weights or w_end > bytes.len) {
++        return error.InvalidTfq3Shard;
++    }
++    const raw_meta = bytes[@intCast(h.off_meta)..@intCast(meta_end)];
++    const metas: []align(1) const TfpwExpertMeta = std.mem.bytesAsSlice(TfpwExpertMeta, raw_meta);
++    if ((h.reserved0 & 0x1) != 0) {
++        if (std.hash.XxHash64.hash(0, raw_meta) != h.reserved1[0]) return error.Tfq3ChecksumMismatch;
++        if (std.hash.XxHash64.hash(0, bytes[@intCast(h.off_scales)..@intCast(sc_end)]) != h.reserved1[1]) return error.Tfq3ChecksumMismatch;
++        if (std.hash.XxHash64.hash(0, bytes[@intCast(h.off_weights)..@intCast(w_end)]) != h.reserved1[2]) return error.Tfq3ChecksumMismatch;
++    }
++    const sc_gu = tensorScales(h.moe_inter, h.hidden_size);
++    const sc_dn = tensorScales(h.hidden_size, h.moe_inter);
++    for (metas) |m| {
++        if (!validBits(m.b_bits)) return error.InvalidTfq3Shard;
++        if (m.b_bits == 4 and (m.gate_word_off % 4 != 0 or m.up_word_off % 4 != 0 or m.down_word_off % 4 != 0)) return error.MisalignedTfq3Tensor;
++        const gu_w = tensorWords(h.moe_inter, h.hidden_size, m.b_bits);
++        const dn_w = tensorWords(h.hidden_size, h.moe_inter, m.b_bits);
++        if ((std.math.add(u64, m.gate_word_off, gu_w) catch return error.InvalidTfq3Shard) > h.stream_words) return error.InvalidTfq3Shard;
++        if ((std.math.add(u64, m.up_word_off, gu_w) catch return error.InvalidTfq3Shard) > h.stream_words) return error.InvalidTfq3Shard;
++        if ((std.math.add(u64, m.down_word_off, dn_w) catch return error.InvalidTfq3Shard) > h.stream_words) return error.InvalidTfq3Shard;
++        if ((std.math.add(u64, m.gate_sc_off, sc_gu) catch return error.InvalidTfq3Shard) > h.scale_halfs) return error.InvalidTfq3Shard;
++        if ((std.math.add(u64, m.up_sc_off, sc_gu) catch return error.InvalidTfq3Shard) > h.scale_halfs) return error.InvalidTfq3Shard;
++        if ((std.math.add(u64, m.down_sc_off, sc_dn) catch return error.InvalidTfq3Shard) > h.scale_halfs) return error.InvalidTfq3Shard;
++    }
++    return .{ .header = h, .metas = metas };
++}
++
++/// Returns true if `dir/pw_v3_tables.bin` exists.
++pub fn hasTables(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
++    const path = std.fs.path.join(gpa, &.{ dir, "pw_v3_tables.bin" }) catch return false;
++    defer gpa.free(path);
++    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
++    return true;
++}
++
++/// Returns true if `dir/<rel>` exists.
++pub fn hasFile(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, rel: []const u8) bool {
++    const path = std.fs.path.join(gpa, &.{ dir, rel }) catch return false;
++    defer gpa.free(path);
++    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
++    return true;
++}
++
++/// A format header must advertise records; a tables sidecar alone never selects TFQ3.
++pub fn hasRecords(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, file: []const u8, magic: u32) bool {
++    const path = std.fs.path.join(gpa, &.{ dir, file }) catch return false;
++    defer gpa.free(path);
++    const f = std.Io.Dir.cwd().openFile(io, path, .{}) catch return false;
++    defer f.close(io);
++    var h: [16]u8 = undefined;
++    if ((f.readPositional(io, &.{&h}, 0) catch return false) != h.len) return false;
++    const count_at: usize = if (magic == magic_tfpw) 12 else 8;
++    return std.mem.readInt(u32, h[0..4], .little) == magic and
++        std.mem.readInt(u32, h[4..8], .little) == format_version and
++        std.mem.readInt(u32, h[count_at..][0..4], .little) != 0;
++}
++
++pub fn hasDense(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
++    if (!hasTables(gpa, io, dir)) return false;
++    const paths = listShards(gpa, io, dir, "") catch return false;
++    defer freePaths(gpa, paths);
++    for (paths) |path| if (hasRecords(gpa, io, dir, std.fs.path.basename(path), magic_tfpn)) return true;
++    return false;
++}
++
++/// Returns true if `dir` contains at least one valid `layer_*.tffpw` shard with `num_experts > 0`.
++pub fn hasAnyTfpw(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
++    const paths = listShards(gpa, io, dir, "layer_") catch return false;
++    defer freePaths(gpa, paths);
++    for (paths) |path| {
++        if (hasRecords(gpa, io, dir, std.fs.path.basename(path), magic_tfpw)) return true;
++    }
++    return false;
++}
++
++/// Returns true if `dir/layer_{layer_idx:0>2}.tffpw` is a valid `TFPW` v3 shard with `num_experts > 0`.
++pub fn hasLayerTfpw(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, layer_idx: u32) bool {
++    var name_buf: [32]u8 = undefined;
++    const fname = std.fmt.bufPrint(&name_buf, "layer_{d:0>2}.tffpw", .{layer_idx}) catch return false;
++    return hasRecords(gpa, io, dir, fname, magic_tfpw);
++}
++
++/// Lists sorted `.tffpw` files in `dir` matching optional `prefix` (e.g., `"qwen27_tfq3-"`).
++pub fn listShards(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, prefix: []const u8) ![][]u8 {
++    var d = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
++    defer d.close(io);
++    var out: std.ArrayList([]u8) = .empty;
++    errdefer {
++        for (out.items) |p| gpa.free(p);
++        out.deinit(gpa);
++    }
++    var it = d.iterate();
++    while (try it.next(io)) |ent| {
++        if (ent.kind != .file and ent.kind != .sym_link) continue;
++        if (!std.mem.endsWith(u8, ent.name, ".tffpw")) continue;
++        if (prefix.len > 0 and !std.mem.startsWith(u8, ent.name, prefix)) continue;
++        const path = try std.fs.path.join(gpa, &.{ dir, ent.name });
++        errdefer gpa.free(path);
++        try out.append(gpa, path);
++    }
++    std.mem.sort([]u8, out.items, {}, struct {
++        fn less(_: void, a: []u8, b: []u8) bool {
++            return std.mem.order(u8, a, b) == .lt;
++        }
++    }.less);
++    return out.toOwnedSlice(gpa);
++}
++
++pub fn freePaths(gpa: std.mem.Allocator, paths: [][]u8) void {
++    for (paths) |p| gpa.free(p);
++    gpa.free(paths);
++}
++
++test "tfq3 format validates PWV3, TFPN, and TFPW headers and rejects corruption" {
++    var tbl: [tables_file_bytes]u8 = @splat(0);
++    std.mem.writeInt(u32, tbl[0..4], magic_tables, .little);
++    std.mem.writeInt(u32, tbl[4..8], format_version, .little);
++    try validateTables(&tbl);
++    try std.testing.expectError(error.InvalidTfq3Tables, validateTables(tbl[0..1024]));
++    std.mem.writeInt(u32, tbl[4..8], 2, .little);
++    try std.testing.expectError(error.InvalidTfq3Tables, validateTables(&tbl));
++
++    // Valid minimal TFPN (1 tensor: 128x128 @ 4b -> 2048 words, 1 scale)
++    const tfpn_size: usize = 3 * @as(usize, @intCast(section_align));
++    const tfpn = try std.testing.allocator.alloc(u8, tfpn_size);
++    defer std.testing.allocator.free(tfpn);
++    @memset(tfpn, 0);
++    const hdr = TfpnHeader{
++        .magic = magic_tfpn,
++        .version = format_version,
++        .num_tensors = 1,
++        .pad0 = 0,
++        .off_meta = @sizeOf(TfpnHeader),
++        .off_scales = section_align,
++        .off_weights = 2 * section_align,
++        .total_scale_halfs = 1,
++        .total_weight_words = tensorWords(128, 128, 4),
++        .pad1 = 0,
++    };
++    @memcpy(tfpn[0..@sizeOf(TfpnHeader)], std.mem.asBytes(&hdr));
++    var meta = std.mem.zeroes(TfpnTensorMeta);
++    @memcpy(meta.name[0..7], "lm_head");
++    meta.r = 128;
++    meta.c = 128;
++    meta.b_bits = 4;
++    meta.word_count = tensorWords(128, 128, 4);
++    @memcpy(tfpn[@sizeOf(TfpnHeader)..][0..@sizeOf(TfpnTensorMeta)], std.mem.asBytes(&meta));
++    const parsed = try validateTfpn(tfpn);
++    try std.testing.expectEqualStrings("lm_head", parsed.metas[0].nameSlice());
++    // Out-of-bounds word_off rejected
++    meta.word_off = 1;
++    @memcpy(tfpn[@sizeOf(TfpnHeader)..][0..@sizeOf(TfpnTensorMeta)], std.mem.asBytes(&meta));
++    try std.testing.expectError(error.MisalignedTfq3Tensor, validateTfpn(tfpn));
++
++    // Valid minimal TFPW (1 expert: hidden=128, inter=128 @ 3b -> 1536 words each x 3 = 4608 words = 18432B)
++    const tfpw_size: usize = 4 * @as(usize, @intCast(section_align));
++    const tfpw = try std.testing.allocator.alloc(u8, tfpw_size);
++    defer std.testing.allocator.free(tfpw);
++    @memset(tfpw, 0);
++    const gw = tensorWords(128, 128, 3);
++    const wh = TfpwHeader{
++        .magic = magic_tfpw,
++        .version = format_version,
++        .layer_idx = 3,
++        .num_experts = 1,
++        .num_tensors = 3,
++        .hidden_size = 128,
++        .moe_inter = 128,
++        .reserved0 = 0,
++        .raw_fp8_bytes = 0,
++        .stream_words = gw * 3,
++        .scale_halfs = 3,
++        .off_meta = @sizeOf(TfpwHeader),
++        .off_scales = section_align,
++        .off_weights = 2 * section_align,
++        .reserved1 = .{ 0, 0, 0, 0 },
++        .meta_tag = @splat(0),
++    };
++    @memcpy(tfpw[0..@sizeOf(TfpwHeader)], std.mem.asBytes(&wh));
++    var em = std.mem.zeroes(TfpwExpertMeta);
++    em.b_bits = 3;
++    em.gate_word_off = 0;
++    em.up_word_off = gw;
++    em.down_word_off = gw * 2;
++    em.gate_sc_off = 0;
++    em.up_sc_off = 1;
++    em.down_sc_off = 2;
++    @memcpy(tfpw[@sizeOf(TfpwHeader)..][0..@sizeOf(TfpwExpertMeta)], std.mem.asBytes(&em));
++    const pw = try validateTfpw(tfpw, 1, 128, 128, null);
++    try std.testing.expectEqual(@as(u32, 3), pw.metas[0].b_bits);
++    try std.testing.expectError(error.InvalidTfq3Shard, validateTfpw(tfpw, 2, 128, 128, null));
++}
+diff --git a/zig/src/cuda/tfq3_lifecycle_test.zig b/zig/src/cuda/tfq3_lifecycle_test.zig
+new file mode 100644
+index 000000000..d7c0b547e
+--- /dev/null
++++ b/zig/src/cuda/tfq3_lifecycle_test.zig
+@@ -0,0 +1,256 @@
++//! CUDA TFQ3 ownership and malformed input regressions without a GPU.
++const std = @import("std");
++const tf = @import("tfq3.zig");
++const fmt = @import("tfq3_format.zig");
++const memory = @import("memory.zig");
++const Driver = @import("driver.zig").Driver;
++const abi = @import("abi.zig");
++const t = std.testing;
++
++const Fake = struct {
++    var next: usize = 0;
++    var live: [64]bool = @splat(false);
++    var duplicate_frees: usize = 0;
++    fn alloc(p: *u64, _: usize) callconv(.c) c_int {
++        next += 1;
++        live[next] = true;
++        p.* = next * 256;
++        return 0;
++    }
++    fn free(p: u64) callconv(.c) c_int {
++        const i = p / 256;
++        if (!live[i]) duplicate_frees += 1;
++        live[i] = false;
++        return 0;
++    }
++    fn copy(_: u64, _: ?*const anyopaque, _: usize) callconv(.c) c_int {
++        return 0;
++    }
++    fn sync(_: abi.Stream) callconv(.c) c_int {
++        return 0;
++    }
++    fn driver() Driver {
++        next = 0;
++        live = @splat(false);
++        duplicate_frees = 0;
++        var d: Driver = .{ .lib = undefined, .api = undefined };
++        d.api.cuMemAlloc_v2 = alloc;
++        d.api.cuMemFree_v2 = free;
++        d.api.cuMemcpyHtoD_v2 = copy;
++        d.api.cuStreamSynchronize = sync;
++        return d;
++    }
++};
++
++fn tables() [fmt.tables_file_bytes]u8 {
++    var b: [fmt.tables_file_bytes]u8 = @splat(0);
++    std.mem.writeInt(u32, b[0..4], fmt.magic_tables, .little);
++    std.mem.writeInt(u32, b[4..8], 3, .little);
++    return b;
++}
++
++fn shard(duplicate: bool, off: u64) ![]u8 {
++    const b = try t.allocator.alloc(u8, 3 * fmt.section_align);
++    @memset(b, 0);
++    const h: fmt.TfpnHeader = .{
++        .magic = fmt.magic_tfpn,
++        .version = 3,
++        .num_tensors = if (duplicate) 2 else 1,
++        .pad0 = 0,
++        .off_meta = 64,
++        .off_scales = fmt.section_align,
++        .off_weights = 2 * fmt.section_align,
++        .total_scale_halfs = 1,
++        .total_weight_words = fmt.tensorWords(128, 128, 4) + 4,
++        .pad1 = 0,
++    };
++    @memcpy(b[0..64], std.mem.asBytes(&h));
++    var m = std.mem.zeroes(fmt.TfpnTensorMeta);
++    @memcpy(m.name[0..7], "lm_head");
++    m.r = 128;
++    m.c = 128;
++    m.b_bits = 4;
++    m.word_off = off;
++    m.word_count = fmt.tensorWords(128, 128, 4);
++    @memcpy(b[64..192], std.mem.asBytes(&m));
++    if (duplicate) {
++        m.name = @splat(0);
++        @memcpy(m.name[0..13], "model.lm_head");
++        @memcpy(b[192..320], std.mem.asBytes(&m));
++    }
++    return b;
++}
++
++fn directory(tmp: *t.TmpDir) ![:0]u8 {
++    return tmp.dir.realPathFileAlloc(t.io, ".", t.allocator);
++}
++
++test "CUDA TFQ3: reserve allocation failure leaves the old scratch owned" {
++    var d = Fake.driver();
++    var k: tf.Kernels = undefined;
++    k.d = &d;
++    k.xrot = null;
++    k.yr = null;
++    k.act_rot = null;
++    k.xrot_elems = 0;
++    k.yr_elems = 0;
++    k.act_rot_elems = 0;
++    try k.reserve(16, 16, 16);
++    defer {
++        if (k.xrot) |*b| b.free();
++        if (k.yr) |*b| b.free();
++        if (k.act_rot) |*b| b.free();
++    }
++    const before = memory.usage(false);
++    const old = k.xrot.?.ptr;
++    const limit = try memory.setAllocationLimit(before.device + before.host);
++    defer _ = memory.setAllocationLimit(limit) catch unreachable;
++    try t.expectError(error.OutOfDeviceMemory, k.reserve(32, 16, 16));
++    try t.expect(Fake.live[old / 256]);
++    try t.expectEqual(old, k.xrot.?.ptr);
++    try t.expectEqual(@as(usize, 16), k.xrot_elems);
++    try t.expectEqual(before.device, memory.usage(false).device);
++    try t.expectEqual(@as(usize, 0), Fake.duplicate_frees);
++}
++
++test "CUDA TFQ3: duplicate canonical name fails with one owner per allocation" {
++    var d = Fake.driver();
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const dir = try directory(&tmp);
++    defer t.allocator.free(dir);
++    const tbl = tables();
++    try tmp.dir.writeFile(t.io, .{ .sub_path = "pw_v3_tables.bin", .data = &tbl });
++    const bytes = try shard(true, 0);
++    defer t.allocator.free(bytes);
++    try tmp.dir.writeFile(t.io, .{ .sub_path = "dup.tffpw", .data = bytes });
++    const before = memory.usage(false).device;
++    try t.expectError(error.DuplicateTfq3Tensor, tf.TfpnStore.loadFile(t.allocator, t.io, &d, dir, "dup.tffpw"));
++    try t.expectEqual(@as(usize, 0), Fake.duplicate_frees);
++    try t.expectEqual(before, memory.usage(false).device);
++}
++
++test "CUDA TFQ3: later invalid shard frees prior shard and tables once" {
++    var d = Fake.driver();
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const dir = try directory(&tmp);
++    defer t.allocator.free(dir);
++    const tbl = tables();
++    try tmp.dir.writeFile(t.io, .{ .sub_path = "pw_v3_tables.bin", .data = &tbl });
++    const bytes = try shard(false, 0);
++    defer t.allocator.free(bytes);
++    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.tffpw", .data = bytes });
++    try tmp.dir.writeFile(t.io, .{ .sub_path = "b.tffpw", .data = "broken" });
++    const before = memory.usage(false).device;
++    try t.expectError(error.InvalidTfq3Shard, tf.TfpnStore.loadDir(t.allocator, t.io, &d, dir, ""));
++    try t.expectEqual(@as(usize, 0), Fake.duplicate_frees);
++    try t.expectEqual(before, memory.usage(false).device);
++}
++
++test "CUDA TFQ3: in-bounds four-bit word offsets require uint4 alignment" {
++    const bytes = try shard(false, 1);
++    defer t.allocator.free(bytes);
++    try t.expectError(error.MisalignedTfq3Tensor, fmt.validateTfpn(bytes));
++    var name: []const u8 = "";
++    try t.expectError(error.MisalignedTfq3Tensor, fmt.validateTfpnNamed(bytes, &name));
++    try t.expectEqual(@intFromPtr(bytes.ptr) + 64, @intFromPtr(name.ptr));
++    try t.expectEqualStrings("lm_head", name);
++}
++
++test "CUDA TFQ3: alignment names borrow the later offending descriptor including full-length names" {
++    for ([_]bool{ false, true }) |full| {
++        const bytes = try shard(true, 1);
++        defer t.allocator.free(bytes);
++        const off = 64 + @offsetOf(fmt.TfpnTensorMeta, "word_off");
++        std.mem.writeInt(u64, bytes[off..][0..8], 0, .little);
++        if (full) @memset(bytes[192..272], 'x');
++        var name: []const u8 = "";
++        try t.expectError(error.MisalignedTfq3Tensor, fmt.validateTfpnNamed(bytes, &name));
++        try t.expectEqual(@intFromPtr(bytes.ptr) + 192, @intFromPtr(name.ptr));
++        try t.expectEqualStrings(if (full) bytes[192..272] else "model.lm_head", name);
++        bytes[192] = 'y';
++        try t.expectEqual(@as(u8, 'y'), name[0]);
++    }
++}
++
++test "CUDA TFQ3: tables refuse all active NaN and infinity fields" {
++    for ([_]u32{ 0x7f800000, 0xff800000, 0x7fc00001 }) |bits| {
++        for (0..6) |i| {
++            var b = tables();
++            std.mem.writeInt(u32, b[8 + 4 * i ..][0..4], bits, .little);
++            try t.expectError(error.InvalidTfq3Tables, fmt.validateTables(&b));
++        }
++    }
++    for ([_]u16{ 0x7c00, 0xfc00, 0x7e01 }) |bits| {
++        var off: usize = 64;
++        while (off < fmt.tables_min_bytes) : (off += 2) {
++            var b = tables();
++            std.mem.writeInt(u16, b[off..][0..2], bits, .little);
++            try t.expectError(error.InvalidTfq3Tables, fmt.validateTables(&b));
++        }
++    }
++}
++
++test "CUDA TFQ3: orphan tables never select a dense checkpoint" {
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const dir = try directory(&tmp);
++    defer t.allocator.free(dir);
++    const tbl = tables();
++    try tmp.dir.writeFile(t.io, .{ .sub_path = "pw_v3_tables.bin", .data = &tbl });
++    try t.expect(!fmt.hasDense(t.allocator, t.io, dir));
++    try tmp.dir.writeFile(t.io, .{ .sub_path = "orphan.tffpw", .data = "broken" });
++    try t.expect(!fmt.hasDense(t.allocator, t.io, dir));
++    const b = try shard(false, 0);
++    defer t.allocator.free(b);
++    try tmp.dir.writeFile(t.io, .{ .sub_path = "dense.tffpw", .data = b });
++    try t.expect(fmt.hasDense(t.allocator, t.io, dir));
++}
++
++test "CUDA TFQ3: dense planning fixes reduction order across every window" {
++    var k: tf.Kernels = undefined;
++    k.yr = .{ .d = undefined, .ptr = 1, .len = 64 * 34816 * 8 * 4 };
++    k.yr_elems = 64 * 34816 * 8;
++    k.xrot_elems = 512 * 5120;
++    for ([_]tf.DenseWeight{
++        .{ .words = 0, .scales = 0, .tables = 0, .n = 128, .k = 1024, .bits = 4 },
++        .{ .words = 0, .scales = 0, .tables = 0, .n = 34944, .k = 128, .bits = 4 },
++    }) |w| {
++        const plan = try k.densePlan(w);
++        try t.expectEqual(w.n <= 34816, plan.split);
++        for (1..65) |rows| try t.expect(@min(rows, plan.cap) != 0);
++        for ([_]usize{ 65, 96, 128, 256, 512, 513, 1024, 1536, 4218 }) |rows| try t.expect(@min(rows, plan.cap) != 0);
++    }
++    k.yr = null;
++    try t.expect(!(try k.densePlan(.{ .words = 0, .scales = 0, .tables = 0, .n = 128, .k = 1024, .bits = 4 })).split);
++}
++
++test "CUDA TFQ3: reserve rolls all slots back at each allocation failure" {
++    for ([_]usize{ 0, 64, 192 }) |headroom| {
++        var d = Fake.driver();
++        var k: tf.Kernels = undefined;
++        k.d = &d;
++        k.xrot = null;
++        k.yr = null;
++        k.act_rot = null;
++        k.xrot_elems = 0;
++        k.yr_elems = 0;
++        k.act_rot_elems = 0;
++        try k.reserve(16, 16, 16);
++        defer {
++            k.xrot.?.free();
++            k.yr.?.free();
++            k.act_rot.?.free();
++        }
++        const before = memory.usage(false);
++        const old = [_]u64{ k.xrot.?.ptr, k.yr.?.ptr, k.act_rot.?.ptr };
++        const limit = try memory.setAllocationLimit(before.device + before.host + headroom);
++        defer _ = memory.setAllocationLimit(limit) catch unreachable;
++        try t.expectError(error.OutOfDeviceMemory, k.reserve(32, 32, 32));
++        for (old) |ptr| try t.expect(Fake.live[ptr / 256]);
++        try t.expectEqualSlices(u64, &old, &.{ k.xrot.?.ptr, k.yr.?.ptr, k.act_rot.?.ptr });
++        try t.expectEqual(before.device, memory.usage(false).device);
++        try t.expectEqual(@as(usize, 0), Fake.duplicate_frees);
++    }
++}
+diff --git a/zig/src/cuda/tfq3_partition.zig b/zig/src/cuda/tfq3_partition.zig
+new file mode 100644
+index 000000000..c26448ba0
+--- /dev/null
++++ b/zig/src/cuda/tfq3_partition.zig
+@@ -0,0 +1,144 @@
++//! Exact packed TFPW tensor-parallel cuts: rows of gate/up, columns of down.
++const std = @import("std");
++const f = @import("tfq3_format.zig");
++
++pub const Cut = struct {
++    dims: usize,
++    whole_inter: usize,
++    first: usize,
++    count: usize,
++
++    pub fn init(dims: usize, inter: usize, first: usize, count: usize) !Cut {
++        if (dims == 0 or inter == 0 or count == 0 or dims % 128 != 0 or inter % 128 != 0 or first % 128 != 0 or count % 128 != 0 or first > inter or count > inter - first) return error.Tfq3Partition;
++        return .{ .dims = dims, .whole_inter = inter, .first = first, .count = count };
++    }
++
++    pub fn words(c: Cut, bits: u32) !usize {
++        if (!f.validBits(bits)) return error.Tfq3Partition;
++        return std.math.mul(usize, try std.math.mul(usize, c.dims, c.count), bits) catch error.Tfq3Partition;
++    }
++
++    pub fn wordCount(c: Cut, bits: u32) !usize {
++        return 3 * (try c.words(bits)) / 32 + (if (c.first == 0) @as(usize, 0) else (c.dims / 16) * 32);
++    }
++
++    pub fn scaleCount(c: Cut) usize {
++        return 3 * (c.dims / 128) * (c.count / 128);
++    }
++};
++
++pub const Expert = struct {
++    meta: f.TfpwExpertMeta,
++    words: []u8,
++    scales: []u8,
++
++    pub fn deinit(e: Expert, a: std.mem.Allocator) void {
++        a.free(e.words);
++        a.free(e.scales);
++    }
++};
++
++fn copy(out: []u8, at: *usize, input: []const u8, from: usize, count: usize) !void {
++    if (from > input.len or count > input.len - from or at.* > out.len or count > out.len - at.*) return error.Tfq3Partition;
++    @memcpy(out[at.*..][0..count], input[from..][0..count]);
++    at.* += count;
++}
++
++/// The output record's offsets are local to this expert's buffers, rebased at upload.
++pub fn repack(a: std.mem.Allocator, c: Cut, meta: f.TfpwExpertMeta, words: []const u8, scales: []const u8) !Expert {
++    const nwords = try c.wordCount(meta.b_bits);
++    const ws = try a.alloc(u8, nwords * 4);
++    errdefer a.free(ws);
++    const ss = try a.alloc(u8, c.scaleCount() * 2);
++    errdefer a.free(ss);
++    var out = meta;
++    var wp: usize = 0;
++    var sp: usize = 0;
++    const packed_col: usize = @as(usize, meta.b_bits) * 64;
++    inline for (.{ "gate", "up" }) |name| {
++        @field(out, name ++ "_word_off") = @intCast(wp / 4);
++        @field(out, name ++ "_sc_off") = @intCast(sp / 2);
++        const wfirst: usize = @intCast(@field(meta, name ++ "_word_off"));
++        const sfirst: usize = @intCast(@field(meta, name ++ "_sc_off"));
++        try copy(ws, &wp, words, (wfirst + (c.first / 16) * (c.dims / 128) * packed_col) * 4, (c.count / 16) * (c.dims / 128) * packed_col * 4);
++        try copy(ss, &sp, scales, (sfirst + (c.first / 128) * (c.dims / 128)) * 2, (c.count / 128) * (c.dims / 128) * 2);
++    }
++    out.down_word_off = @intCast(wp / 4);
++    out.down_sc_off = @intCast(sp / 2);
++    const full_cols = c.whole_inter / 128;
++    const first_col = c.first / 128;
++    const cols = c.count / 128;
++    for (0..c.dims / 16) |strip| {
++        const start = @as(usize, @intCast(meta.down_word_off)) + (strip * full_cols + first_col) * packed_col;
++        try copy(ws, &wp, words, start * 4, cols * packed_col * 4);
++    }
++    for (0..c.dims / 128) |block| {
++        const start = @as(usize, meta.down_sc_off) + block * full_cols + first_col;
++        try copy(ss, &sp, scales, start * 2, cols * 2);
++    }
++    // A column cut must resume the affine-coset decoder's rolling state.
++    // One predecessor word per lane/16-row strip suffices for all 3/4/5-bit streams.
++    out.reserved = .{ 0, 0 };
++    if (first_col != 0) {
++        out.reserved = .{ @intCast(wp / 4), 1 };
++        for (0..c.dims / 16) |strip| for (0..32) |lane| {
++            const strip_start = @as(usize, @intCast(meta.down_word_off)) + strip * full_cols * packed_col;
++            const prev = if (meta.b_bits == 4)
++                ((first_col * 2 - 1) * 32 + lane) * 4 + 3
++            else
++                (first_col * (@as(usize, meta.b_bits) * 2) - 1) * 32 + lane;
++            try copy(ws, &wp, words, (strip_start + prev) * 4, 4);
++        };
++    }
++    if (wp != ws.len or sp != ss.len) return error.Tfq3Partition;
++    return .{ .meta = out, .words = ws, .scales = ss };
++}
++
++test "TFQ3 TP4: gate/up rows and down columns preserve every packed word and scale at 3/4/5 bits" {
++    const a = std.testing.allocator;
++    const dims = 256;
++    const inter = 512;
++    inline for (.{ 3, 4, 5 }) |bits| {
++        const one = dims * inter * bits / 32;
++        const sc = (dims / 128) * (inter / 128);
++        const words = try a.alloc(u8, 3 * one * 4);
++        defer a.free(words);
++        const scales = try a.alloc(u8, 3 * sc * 2);
++        defer a.free(scales);
++        for (0..3 * one) |i| std.mem.writeInt(u32, words[i * 4 ..][0..4], @intCast(i), .little);
++        for (0..3 * sc) |i| std.mem.writeInt(u16, scales[i * 2 ..][0..2], @intCast(i), .little);
++        const meta: f.TfpwExpertMeta = .{ .b_bits = bits, .heat_rank = 7, .gate_word_off = 0, .up_word_off = one, .down_word_off = 2 * one, .gate_sc_off = 0, .up_sc_off = sc, .down_sc_off = 2 * sc, .gate_snr_db = 1, .up_snr_db = 2, .down_snr_db = 3, .reserved = .{ 0, 0 } };
++        for (0..4) |rank| {
++            const c = try Cut.init(dims, inter, rank * 128, 128);
++            const out = try repack(a, c, meta, words, scales);
++            defer out.deinit(a);
++            try std.testing.expectEqual(@as(u32, bits), out.meta.b_bits);
++            try std.testing.expectEqual(@as(u32, 7), out.meta.heat_rank);
++            inline for (.{ "gate", "up" }, 0..) |name, mi| {
++                const off: usize = @intCast(@field(out.meta, name ++ "_word_off"));
++                for (0..one / 4) |j| {
++                    const expected = mi * one + rank * (one / 4) + j;
++                    try std.testing.expectEqual(@as(u32, @intCast(expected)), std.mem.readInt(u32, out.words[(off + j) * 4 ..][0..4], .little));
++                }
++            }
++            const down: usize = @intCast(out.meta.down_word_off);
++            const block_words = bits * 64;
++            for (0..dims / 16) |strip| for (0..block_words) |j| {
++                const expected = 2 * one + strip * 4 * block_words + rank * block_words + j;
++                try std.testing.expectEqual(@as(u32, @intCast(expected)), std.mem.readInt(u32, out.words[(down + strip * block_words + j) * 4 ..][0..4], .little));
++            };
++            if (rank > 0) {
++                const seed: usize = out.meta.reserved[0];
++                try std.testing.expectEqual(@as(u32, 1), out.meta.reserved[1]);
++                for (0..dims / 16) |strip| for (0..32) |lane| {
++                    const prev = if (bits == 4) ((rank * 2 - 1) * 32 + lane) * 4 + 3 else (rank * bits * 2 - 1) * 32 + lane;
++                    const expected = 2 * one + strip * 4 * block_words + prev;
++                    try std.testing.expectEqual(@as(u32, @intCast(expected)), std.mem.readInt(u32, out.words[(seed + strip * 32 + lane) * 4 ..][0..4], .little));
++                };
++            }
++            for (0..dims / 128) |block| try std.testing.expectEqual(@as(u16, @intCast(2 * sc + block * 4 + rank)), std.mem.readInt(u16, out.scales[(@as(usize, out.meta.down_sc_off) + block) * 2 ..][0..2], .little));
++        }
++    }
++    try std.testing.expectError(error.Tfq3Partition, Cut.init(256, 512, 64, 128));
++    try std.testing.expectError(error.Tfq3Partition, Cut.init(256, 512, 384, 256));
++}
+diff --git a/zig/src/families/glm/cuda_engine.zig b/zig/src/families/glm/cuda_engine.zig
+index b8353afba..384834bda 100644
+--- a/zig/src/families/glm/cuda_engine.zig
++++ b/zig/src/families/glm/cuda_engine.zig
+@@ -125,17 +125,23 @@ pub const Engine = struct {
+         const cfg_path = try std.fs.path.join(a, &.{ checkpoint, "config.json" });
+         const text = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(1 << 24));
+         var why: modelopt.Why = .{};
+-        const admitted = if (exl3.isExl3(gpa, text)) exl3.admit(gpa, text, &why) else @import("cuda_formats.zig").admit(gpa, text, &why);
+-        admitted catch |err| { // anything but NVFP4, MIXED_PRECISION in recipes read here or EXL3 is refused by name before loading
+-            std.log.err("{s}: {s}", .{ cfg_path, why.text() });
+-            return err;
+-        };
++        const is_tfq3 = @import("cuda_tfq3_tp.zig").present(gpa, io, checkpoint);
++        if (is_tfq3) {
++            if (world != 1 and world != 2 and world != 4) return error.Tfq3Partition;
++        } else {
++            const admitted = if (exl3.isExl3(gpa, text)) exl3.admit(gpa, text, &why) else @import("cuda_formats.zig").admit(gpa, text, &why);
++            admitted catch |err| {
++                std.log.err("{s}: {s}", .{ cfg_path, why.text() });
++                return err;
++            };
++        }
+         const c = try config.parse(gpa, text);
+         var stream = try cuda.Stream.init(d, false);
+         errdefer stream.deinit();
+         const config_hash = try ranks.hashFile(a, io, cfg_path);
+         const program_hash = try ranks.hashFile(a, io, "/proc/self/exe");
+-        const checkpoint_digest = try ranks.artifact(a, io, checkpoint);
++        const base_digest = try ranks.artifact(a, io, checkpoint);
++        const checkpoint_digest = if (is_tfq3) try @import("cuda_tfq3_tp.zig").fingerprint(gpa, io, checkpoint, base_digest) else base_digest;
+         var fp = ranks.Fingerprint.of(
+             world,
+             rank,
+@@ -163,10 +169,14 @@ pub const Engine = struct {
+         const spans = try gpa.alloc(shard.Span, world);
+         errdefer gpa.free(spans);
+         for (spans, 0..) |*sp, q| sp.* = (try shard.Share.of(&c, q, world)).vocab;
+-        const block32 = if (exl3.isExl3(gpa, text)) null else try @import("cuda_experts.zig").wantsBlock32(gpa, text);
++        const block32 = if (is_tfq3 or exl3.isExl3(gpa, text)) null else try @import("cuda_experts.zig").wantsBlock32(gpa, text);
+         var m = try fw.Modules.load(d, ctx, block32);
+         errdefer m.deinit();
+-        const pair = prompt_pair.wanted(o.settings.pair, o.settings.solo, world);
++        const wanted_pair = prompt_pair.wanted(o.settings.pair, o.settings.solo, world);
++        // The TFQ3 kernels own one scratch set. Paired prompt chunks run on two
++        // streams and must not alias it; keep sequential prompt chunks for TFQ3.
++        const pair = !is_tfq3 and wanted_pair;
++        if (is_tfq3 and wanted_pair) std.log.info("glm tfq3: paired prompt overlap disabled; TFQ3 scratch is shared across prompt chunks", .{});
+         var pieces = try fw.Pieces.init(d, o.settings.pieces, pair);
+         errdefer pieces.deinit();
+         if (o.settings.layers > c.layers) return error.BadLayers;
+@@ -191,6 +201,14 @@ pub const Engine = struct {
+         const tiler: Tile = .{ .gpa = gpa, .mk = &e.m.mm, .s = stream, .d = d, .enabled = o.settings.tiled, .dense = o.settings.dense_bits, .head = o.settings.head_bits, .packs = &e.packs };
+         e.w = try @import("cuda_load_owner.zig").finish(try weights.load(gpa, io, d, stream, e.m.tools(), checkpoint, c, share, layers, o.mtp), tiler, Tile.apply);
+         errdefer e.w.deinit();
++        if (is_tfq3) {
++            var tk = try cuda.tfq3.Kernels.load(d);
++            errdefer tk.unload();
++            try tk.reserve(fw.solo_rows * c.hidden, 0, fw.solo_rows * c.topk * share.moe.len());
++            e.m.tfq3 = tk;
++            std.log.info("glm tfq3: TP={d} local intermediate [{d},{d}); affine residuals reconstructed to BF16 before the selected dense/head packing", .{ world, share.moe.lo, share.moe.hi });
++        }
++
+         errdefer {
+             gpa.free(e.packs.ptrs);
+             gpa.free(e.packs.bits);
+diff --git a/zig/src/families/glm/cuda_formats.zig b/zig/src/families/glm/cuda_formats.zig
+index 8dd0bbaf5..f2c812cc9 100644
+--- a/zig/src/families/glm/cuda_formats.zig
++++ b/zig/src/families/glm/cuda_formats.zig
+@@ -211,7 +211,8 @@ pub fn cut(L: anytype, ck: *core.Checkpoint, mods: []const []const u8, parts: []
+     switch (got.?) {
+         .bf16 => {
+             for (parts, mods) |q, m| {
+-                const t = try ck.get(try std.fmt.bufPrint(&wb, "{s}.weight", .{m}));
++                const key = try std.fmt.bufPrint(&wb, "{s}.weight", .{m});
++                const t = if (@hasDecl(@TypeOf(L.*), "readTensor")) try L.readTensor(ck, key) else try ck.get(key);
+                 if (q.cols) |c| try L.cols(t, c[0], c[1], .bf16) else if (q.rows) |r| try L.rows(t, r[0], r[1], t.dim(0), .bf16) else try L.whole(t, .bf16);
+             }
+             return .{ .bf16 = try L.put(name, args) };
+diff --git a/zig/src/families/glm/cuda_forward.zig b/zig/src/families/glm/cuda_forward.zig
+index 5a6f0247d..286c39db4 100644
+--- a/zig/src/families/glm/cuda_forward.zig
++++ b/zig/src/families/glm/cuda_forward.zig
+@@ -54,11 +54,13 @@ pub const Modules = struct {
+     pack_dense: cuda.Function,
+     quant: quant.Kernels,
+     q4: q4.Kernels,
++    tfq3: ?cuda.tfq3.Kernels = null,
+ 
+     /// `block32`: a csf0_v1 checkpoint's block 32 experts' image too, for its codes' values (experts.wantsBlock32).
+     pub fn load(d: *const cuda.Driver, ctx: *const cuda.Context, block32: ?cuda.experts32.Values) !Modules {
+         const k = cuda.kernels;
+         var m: Modules = undefined;
++        m.tfq3 = null;
+         var n: usize = 0;
+         errdefer for (m.mods[0..n]) |*x| x.unload();
+         for (&m.mods, [_][]const u8{ k.glm_kda, k.glm_ops, k.experts, k.affine4_pack, k.glm_quant, k.qmm_group, k.glm_glue, k.glm_mm }) |*x, image| {
+@@ -107,6 +109,7 @@ pub const Modules = struct {
+     }
+ 
+     pub fn deinit(m: *Modules) void {
++        if (m.tfq3) |*k| k.unload();
+         if (m.index) |*x| x.unload();
+         m.exl3.unload();
+         for (&m.mods) |*x| x.unload();
+@@ -259,7 +262,7 @@ pub const Forward = struct {
+     }
+ 
+     fn moeKernels(f: *const Forward) moe.Kernels {
+-        return .{ .set = f.set(), .experts = &f.m.experts, .exl3 = &f.m.exl3, .put_slot = f.m.put_slot, .prof = f.prof };
++        return .{ .set = f.set(), .experts = &f.m.experts, .exl3 = &f.m.exl3, .tfq3 = if (f.m.tfq3) |*k| k else null, .put_slot = f.m.put_slot, .prof = f.prof };
+     }
+ 
+     pub const Site = enum { mixer, ffn };
+diff --git a/zig/src/families/glm/cuda_moe.zig b/zig/src/families/glm/cuda_moe.zig
+index edde69f93..8c4e69ff3 100644
+--- a/zig/src/families/glm/cuda_moe.zig
++++ b/zig/src/families/glm/cuda_moe.zig
+@@ -15,6 +15,7 @@ pub const Layer = struct {
+     bias: u64,
+     routed: cuda.experts.Layer, // NVFP4 experts, or only the shape (width, dims, limit) when `exl3` holds them
+     exl3: ?exl3.Experts = null,
++    tfq3: ?cuda.tfq3.MoeLayer = null,
+     count: usize,
+     shared_gu: projection.Proj, // as the checkpoint stores them: bf16, block FP8 or the MTP's MXFP8
+     shared_down: projection.Proj,
+@@ -42,7 +43,7 @@ pub const Scratch = struct {
+ };
+ 
+ /// The kernels the block runs: the captured Triton set, the grouped NVFP4 experts, the plan, and glm_ops.
+-pub const Kernels = struct { set: glue.Set, experts: *const experts.Kernels, exl3: *const exl3.Kernels, put_slot: cuda.Function, prof: ?*prof_mod.Prof = null };
++pub const Kernels = struct { set: glue.Set, experts: *const experts.Kernels, exl3: *const exl3.Kernels, tfq3: ?*const cuda.tfq3.Kernels = null, put_slot: cuda.Function, prof: ?*prof_mod.Prof = null };
+ 
+ /// forward.moe_block: out [rows][dims] fp32 partial; `prompt`: 64-pair items, the prompt kernels, bf16 slot rows.
+ pub fn block(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_stride: usize, rows: usize, prompt: bool, out: u64) !void {
+@@ -63,6 +64,10 @@ pub fn body(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_str
+     defer stamp.end();
+     if (k.prof) |p| p.mark(stream, .router);
+     defer if (k.prof) |p| p.mark(stream, .routed);
++    if (l.tfq3) |w| {
++        const tk = k.tfq3 orelse return error.FormatNotLoaded;
++        return tk.moe(stream, w, x, x_stride, s.pick, @intCast(slots), s.ey, @intCast(slots), rows, @intCast(l.top_k), @floatCast(l.routed.limit), 0, true);
++    }
+     if (l.exl3) |w| return exl3.run(k.exl3, k.experts, stream, w, s.x3, s.plan, x, x_stride, s.pick, slots, rows, l.count, d, l.routed.width, l.routed.limit, prompt, s.ey, s.eact);
+     const plan: experts.Plan = .{ .route = s.plan, .slots = slots, .experts = l.count + 1, .prompt = prompt, .fact = !prompt and k.experts.fact and l.routed.format == .nvfp4 };
+     try experts.route(k.experts, stream, s.pick, rows * slots, plan);
+@@ -77,7 +82,7 @@ pub fn fill(k: Kernels, stream: cuda.Stream, l: Layer, s: Scratch, x: u64, x_str
+     const d = l.routed.dims;
+     const slots = l.top_k + 1;
+     const n = hi - lo;
+-    const bf16_slots = prompt and l.exl3 == null; // the slot rows: bf16 in an NVFP4 prompt chunk, else fp32
++    const bf16_slots = prompt and l.exl3 == null and l.tfq3 == null; // the slot rows: bf16 in an NVFP4 prompt chunk, else fp32
+     const eb: usize = if (bf16_slots) 2 else 4;
+     try projection.matmul(k.set, stream, l.shared_gu, x + lo * x_stride * 2, x_stride, s.sgu + lo * 2 * l.shared * 2, s.mm_part, n, 2 * l.shared, d, false);
+     try glue.swiglu(k.set, stream, s.sgu + lo * 2 * l.shared * 2, s.sact + lo * l.shared * 2, s.sxs + lo * (l.shared / 64) * 4, l.routed.limit, n, l.shared);
+diff --git a/zig/src/families/glm/cuda_mtp_load.zig b/zig/src/families/glm/cuda_mtp_load.zig
+index eb8814498..84cfe93ce 100644
+--- a/zig/src/families/glm/cuda_mtp_load.zig
++++ b/zig/src/families/glm/cuda_mtp_load.zig
+@@ -12,6 +12,7 @@ const prefix = "model.language_model.";
+ /// weights.load's MTPW: layer `layers` as plain DSA + MoE, norms, eh_proj, draft head from the rank's head rows.
+ pub fn load(L: anytype, head_ck: *core.Checkpoint) !weights.Mtp {
+     const c = &L.w.config;
++    defer { if (@hasDecl(@TypeOf(L.*), "clearDecoded")) L.clearDecoded(); }
+     const i = c.layers;
+     const in_norm = try L.norm("layers.{d}.input_layernorm.weight", .{i}, "layers.{d}.in_norm");
+     const post_norm = try L.norm("layers.{d}.post_attention_layernorm.weight", .{i}, "layers.{d}.post_norm");
+diff --git a/zig/src/families/glm/cuda_native.zig b/zig/src/families/glm/cuda_native.zig
+index b8eada986..dbd646560 100644
+--- a/zig/src/families/glm/cuda_native.zig
++++ b/zig/src/families/glm/cuda_native.zig
+@@ -19,7 +19,7 @@ const kp = @import("core").kv_prompts;
+ const kv = @import("core").kv_pool;
+ 
+ pub const model_type = "glm5_next";
+-pub const formats: []const []const u8 = &.{ "modelopt-nvfp4", "modelopt-mixed", "exl3" };
++pub const formats: []const []const u8 = &.{ "modelopt-nvfp4", "modelopt-mixed", "exl3", "tfq3", "mlx-q8g64" };
+ // cc-defer: a fixed window; the Python family sizes it from free memory (capacity.admit), port that when serving needs
+ pub const default_context: i64 = 8192;
+ pub const ceiling_switch = @import("cuda_env.zig").ceiling_switch;
+diff --git a/zig/src/families/glm/cuda_tfq3_tp.zig b/zig/src/families/glm/cuda_tfq3_tp.zig
+new file mode 100644
+index 000000000..cf37bc751
+--- /dev/null
++++ b/zig/src/families/glm/cuda_tfq3_tp.zig
+@@ -0,0 +1,252 @@
++//! GLM TFQ3 MoE upload for the existing Mia tensor-parallel forward.
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const fmt = cuda.tfq3_format;
++const partition = cuda.tfq3_partition;
++
++pub fn present(a: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
++    return fmt.hasTables(a, io, dir) and fmt.hasRecords(a, io, dir, "layer_03.tffpw", fmt.magic_tfpw);
++}
++
++pub const Store = struct {
++    a: std.mem.Allocator,
++    dir: []u8,
++    tables: cuda.DeviceBuffer,
++    layers: std.ArrayList(cuda.tfq3.OwnedMoeLayer) = .empty,
++
++    pub fn open(a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8) !*Store {
++        const s = try a.create(Store);
++        errdefer a.destroy(s);
++        const path = try a.dupe(u8, dir);
++        errdefer a.free(path);
++        const tables = try cuda.tfq3.uploadTables(a, io, d, dir);
++        s.* = .{ .a = a, .dir = path, .tables = tables };
++        return s;
++    }
++
++    pub fn deinit(s: *Store) void {
++        for (s.layers.items) |*l| l.deinit();
++        s.layers.deinit(s.a);
++        s.tables.free();
++        s.a.free(s.dir);
++        s.a.destroy(s);
++    }
++
++    pub fn load(s: *Store, io: std.Io, d: *const cuda.Driver, i: u32, experts: usize, dims: usize, inter: usize, lo: usize, hi: usize) !cuda.tfq3.MoeLayer {
++        if (hi < lo) return error.Tfq3Partition;
++        const cut = try partition.Cut.init(dims, inter, lo, hi - lo);
++        const name = try std.fmt.allocPrint(s.a, "{s}/layer_{d:0>2}.tffpw", .{ s.dir, i });
++        defer s.a.free(name);
++        var file = try std.Io.Dir.cwd().openFile(io, name, .{});
++        defer file.close(io);
++        const stat = try file.stat(io);
++        var map = try std.Io.File.MemoryMap.create(io, file, .{ .len = std.math.cast(usize, stat.size) orelse return error.InvalidTfq3Shard, .protection = .{ .read = true, .write = false }, .populate = false });
++        defer map.destroy(io);
++        const bytes = map.memory;
++        const parsed = try fmt.validateTfpw(bytes, @intCast(experts), @intCast(dims), @intCast(inter), i);
++        const h = parsed.header;
++        const meta = parsed.metas;
++        const source_w = bytes[@intCast(h.off_weights)..][0 .. @as(usize, @intCast(h.stream_words)) * 4];
++        const source_s = bytes[@intCast(h.off_scales)..][0 .. @as(usize, @intCast(h.scale_halfs)) * 2];
++        var words: usize = 0;
++        for (meta) |m| words = try std.math.add(usize, words, try cut.wordCount(m.b_bits));
++        const scales = try std.math.mul(usize, experts, cut.scaleCount());
++        var wb = try cuda.DeviceBuffer.alloc(d, try std.math.mul(usize, words, 4));
++        errdefer wb.free();
++        var sb = try cuda.DeviceBuffer.alloc(d, try std.math.mul(usize, scales, 2));
++        errdefer sb.free();
++        const out_meta = try s.a.alloc(fmt.TfpwExpertMeta, experts);
++        defer s.a.free(out_meta);
++        var wo: usize = 0;
++        var so: usize = 0;
++        for (meta, out_meta) |m, *dest| {
++            const one = try partition.repack(s.a, cut, m, source_w, source_s);
++            defer one.deinit(s.a);
++            dest.* = one.meta;
++            inline for (.{ "gate", "up", "down" }) |member| {
++                @field(dest.*, member ++ "_word_off") += @intCast(wo);
++                @field(dest.*, member ++ "_sc_off") += std.math.cast(u32, so) orelse return error.InvalidTfq3Shard;
++            }
++            if (dest.reserved[1] != 0) dest.reserved[0] += std.math.cast(u32, wo) orelse return error.InvalidTfq3Shard;
++            try wb.upload(wo * 4, one.words);
++            try sb.upload(so * 2, one.scales);
++            wo += one.words.len / 4;
++            so += one.scales.len / 2;
++        }
++        if (wo != words or so != scales) return error.InvalidTfq3Shard;
++        var mb = try cuda.DeviceBuffer.fromHost(d, std.mem.sliceAsBytes(out_meta));
++        errdefer mb.free();
++        const layer: cuda.tfq3.MoeLayer = .{ .weights = wb.ptr, .scales = sb.ptr, .metas = mb.ptr, .tables = s.tables.ptr, .experts = @intCast(experts), .dims = @intCast(dims), .inter = @intCast(cut.count), .inter_offset = @intCast(lo) };
++        try s.layers.append(s.a, .{ .layer = layer, .w_buf = wb, .s_buf = sb, .m_buf = mb });
++        return layer;
++    }
++};
++
++// Sidecars are not listed in the safetensors index. Include their content in rank
++// agreement and prompt-cache identity; a same-sized changed expert cannot reuse KV.
++pub fn fingerprint(a: std.mem.Allocator, io: std.Io, dir: []const u8, base: [32]u8) ![32]u8 {
++    const root = try core.digest_cache.environmentRoot(a);
++    defer if (root) |p| a.free(p);
++    const cache: core.digest_cache.Cache = .{ .root = root };
++    var hash = std.crypto.hash.sha2.Sha256.init(.{});
++    hash.update("GLM-TFQ3-TP-v1");
++    hash.update(&base);
++    for (0..43) |n| {
++        const name = if (n == 0) try a.dupe(u8, "pw_v3_tables.bin") else try std.fmt.allocPrint(a, "layer_{d:0>2}.tffpw", .{n + 2});
++        defer a.free(name);
++        const path = try std.fs.path.join(a, &.{ dir, name });
++        defer a.free(path);
++        const item = try cache.get(a, io, path, false, FileHash{ .io = io });
++        hash.update(name);
++        hash.update(&item.value.sha256);
++    }
++    return hash.finalResult();
++}
++
++const FileHash = struct {
++    io: std.Io,
++    pub fn read(self: FileHash, file: std.Io.File, size: u64) !core.digest_cache.Value {
++        var buffer: [256 * 1024]u8 = undefined;
++        var hash = std.crypto.hash.sha2.Sha256.init(.{});
++        var pos: u64 = 0;
++        while (pos < size) {
++            const count: usize = @intCast(@min(size - pos, buffer.len));
++            if (try file.readPositionalAll(self.io, buffer[0..count], pos) != count) return error.ShortTfq3File;
++            hash.update(buffer[0..count]);
++            pos += count;
++        }
++        return .{ .sha256 = hash.finalResult() };
++    }
++};
++
++test "TFQ3 TP4: native store uploads only its rank, rebases decoder states, releases allocations and fingerprints sidecars" {
++    const t = std.testing;
++    const Fake = struct {
++        var live: usize = 0;
++        fn alloc(ptr: *u64, n: usize) callconv(.c) c_int {
++            const b = std.heap.page_allocator.alloc(u8, n + @sizeOf(usize)) catch return 2;
++            std.mem.writeInt(usize, b[0..@sizeOf(usize)], n, .little);
++            ptr.* = @intFromPtr(b.ptr) + @sizeOf(usize);
++            live += 1;
++            return 0;
++        }
++        fn free(ptr: u64) callconv(.c) c_int {
++            const base: [*]u8 = @ptrFromInt(ptr - @sizeOf(usize));
++            const n = std.mem.readInt(usize, base[0..@sizeOf(usize)], .little);
++            std.heap.page_allocator.free(base[0 .. n + @sizeOf(usize)]);
++            live -= 1;
++            return 0;
++        }
++        fn sync(_: cuda.abi.Stream) callconv(.c) c_int { return 0; }
++        fn copy(dst: u64, src: ?*const anyopaque, n: usize) callconv(.c) c_int {
++            const out: [*]u8 = @ptrFromInt(dst);
++            const input: [*]const u8 = @ptrCast(src.?);
++            @memcpy(out[0..n], input[0..n]);
++            return 0;
++        }
++    };
++    var d: cuda.Driver = .{ .lib = undefined, .api = undefined };
++    d.api.cuMemAlloc_v2 = Fake.alloc;
++    d.api.cuMemFree_v2 = Fake.free;
++    d.api.cuMemcpyHtoD_v2 = Fake.copy;
++    d.api.cuStreamSynchronize = Fake.sync;
++    const a = t.allocator;
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", a);
++    defer a.free(dir);
++    var tables: [fmt.tables_file_bytes]u8 = @splat(0);
++    std.mem.writeInt(u32, tables[0..4], fmt.magic_tables, .little);
++    std.mem.writeInt(u32, tables[4..8], 3, .little);
++    try tmp.dir.writeFile(t.io, .{ .sub_path = "pw_v3_tables.bin", .data = &tables });
++    const words = fmt.tensorWords(512, 256, 4);
++    const scales = fmt.tensorScales(512, 256);
++    var h = std.mem.zeroes(fmt.TfpwHeader);
++    h.magic = fmt.magic_tfpw;
++    h.version = 3;
++    h.layer_idx = 3;
++    h.num_experts = 2;
++    h.hidden_size = 256;
++    h.moe_inter = 512;
++    h.stream_words = 6 * words;
++    h.scale_halfs = 6 * scales;
++    h.off_meta = @sizeOf(fmt.TfpwHeader);
++    h.off_scales = fmt.section_align;
++    h.off_weights = 2 * fmt.section_align;
++    const bytes = try a.alloc(u8, @intCast(h.off_weights + h.stream_words * 4));
++    defer a.free(bytes);
++    @memset(bytes, 0);
++    @memcpy(bytes[0..@sizeOf(fmt.TfpwHeader)], std.mem.asBytes(&h));
++    for (0..2) |e| {
++        var m = std.mem.zeroes(fmt.TfpwExpertMeta);
++        m.b_bits = 4;
++        m.heat_rank = @intCast(e);
++        m.gate_word_off = e * 3 * words;
++        m.up_word_off = m.gate_word_off + words;
++        m.down_word_off = m.up_word_off + words;
++        m.gate_sc_off = @intCast(e * 3 * scales);
++        m.up_sc_off = m.gate_sc_off + @as(u32, @intCast(scales));
++        m.down_sc_off = m.up_sc_off + @as(u32, @intCast(scales));
++        @memcpy(bytes[@as(usize, @intCast(h.off_meta)) + e * 64 ..][0..64], std.mem.asBytes(&m));
++    }
++    for (0..@intCast(h.stream_words)) |i| std.mem.writeInt(u32, bytes[@as(usize, @intCast(h.off_weights)) + i * 4 ..][0..4], @intCast(i), .little);
++    try tmp.dir.writeFile(t.io, .{ .sub_path = "layer_03.tffpw", .data = bytes });
++    try t.expect(present(a, t.io, dir));
++    const parsed = try fmt.validateTfpw(bytes, 2, 256, 512, 3);
++    for (0..4) |rank| {
++        const s = try Store.open(a, t.io, &d, dir);
++        const layer = try s.load(t.io, &d, 3, 2, 256, 512, rank * 128, (rank + 1) * 128);
++        try t.expectEqual(@as(u32, 128), layer.inter);
++        try t.expectEqual(@as(u32, @intCast(rank * 128)), layer.inter_offset);
++        const out = s.layers.items[0];
++        const actual_words: [*]const u8 = @ptrFromInt(out.w_buf.ptr);
++        const actual_meta: [*]const fmt.TfpwExpertMeta = @ptrFromInt(out.m_buf.ptr);
++        var wo: usize = 0;
++        for (parsed.metas, 0..) |m, e| {
++            const expected = try partition.repack(a, try partition.Cut.init(256, 512, rank * 128, 128), m,
++                bytes[@intCast(h.off_weights)..], bytes[@intCast(h.off_scales)..][0..@intCast(h.scale_halfs * 2)]);
++            defer expected.deinit(a);
++            try t.expectEqualSlices(u8, expected.words, actual_words[wo * 4 ..][0..expected.words.len]);
++            try t.expectEqual(expected.meta.gate_word_off + wo, actual_meta[e].gate_word_off);
++            if (rank > 0) try t.expectEqual(expected.meta.reserved[0] + @as(u32, @intCast(wo)), actual_meta[e].reserved[0]);
++            wo += expected.words.len / 4;
++        }
++        try t.expect(out.w_buf.len < bytes.len / 2);
++        s.deinit();
++        try t.expectEqual(@as(usize, 0), Fake.live);
++    }
++    for (4..45) |i| {
++        var b: [32]u8 = undefined;
++        const name = try std.fmt.bufPrint(&b, "layer_{d:0>2}.tffpw", .{i});
++        try tmp.dir.writeFile(t.io, .{ .sub_path = name, .data = "synthetic identity fixture" });
++    }
++    const before = try fingerprint(a, t.io, dir, @splat(0));
++    try tmp.dir.writeFile(t.io, .{ .sub_path = "layer_44.tffpw", .data = "SYNTHETIC identity fixture" });
++    const after = try fingerprint(a, t.io, dir, @splat(0));
++    try t.expect(!std.mem.eql(u8, &before, &after));
++}
++
++
++/// Published MLX DSA embed_q is [head, latent, nope]; native attention uses
++/// [local head, nope, latent]. Transpose only the selected heads.
++pub fn absorbedKeys(a: std.mem.Allocator, eq: core.checkpoint.Tensor, heads: usize, latent: usize, nope: usize, lo: usize, hi: usize) ![]u16 {
++    if (!eq.is(.bf16, &.{ heads, latent, nope }) or hi < lo or hi > heads) return error.UnexpectedTensor;
++    const out = try a.alloc(u16, (hi - lo) * nope * latent);
++    for (lo..hi) |head| for (0..nope) |r| for (0..latent) |col| {
++        const from = (head * latent + col) * nope + r;
++        out[((head - lo) * nope + r) * latent + col] = std.mem.readInt(u16, eq.bytes[from * 2 ..][0..2], .little);
++    };
++    return out;
++}
++
++test "TFQ3 TP4: absorbed DSA keys transpose only a rank's heads" {
++    const t = std.testing;
++    var values: [4 * 8 * 4]u16 = undefined;
++    for (&values, 0..) |*v, i| v.* = @intCast(i);
++    const eq: core.checkpoint.Tensor = .{ .dtype = .bf16, .rank = 3, .shape = .{ 4, 8, 4, 0, 0 }, .bytes = std.mem.sliceAsBytes(&values) };
++    const out = try absorbedKeys(t.allocator, eq, 4, 8, 4, 1, 3);
++    defer t.allocator.free(out);
++    for (0..2) |head| for (0..4) |r| for (0..8) |col| try t.expectEqual(values[((head + 1) * 8 + col) * 4 + r], out[(head * 4 + r) * 8 + col]);
++    try t.expectError(error.UnexpectedTensor, absorbedKeys(t.allocator, eq, 4, 8, 4, 3, 5));
++}
+diff --git a/zig/src/families/glm/cuda_vision.zig b/zig/src/families/glm/cuda_vision.zig
+index 75bc51297..b7ec3abde 100644
+--- a/zig/src/families/glm/cuda_vision.zig
++++ b/zig/src/families/glm/cuda_vision.zig
+@@ -93,6 +93,26 @@ fn refuse(module: []const u8, declared: formats.Declared, stored: formats.Stored
+     return error.UnreadableFormat;
+ }
+ 
++// MLX affine scales/biases belong to the packed weight, not independent vision tensors.
++fn affineAux(ck: *core.Checkpoint, name: []const u8) bool {
++    inline for (.{ ".scales", ".biases" }) |suffix| if (std.mem.endsWith(u8, name, suffix)) {
++        var buf: [256]u8 = undefined;
++        const wname = std.fmt.bufPrint(&buf, "{s}.weight", .{name[0 .. name.len - suffix.len]}) catch return false;
++        const w = ck.get(wname) catch return false;
++        return w.dtype == .u32;
++    };
++    return false;
++}
++
++fn affine(ck: *core.Checkpoint, name: []const u8, w: core.checkpoint.Tensor) !?struct { s: core.checkpoint.Tensor, b: core.checkpoint.Tensor, l: core.mlx_affine.Layout } {
++    if (w.dtype != .u32 or !std.mem.endsWith(u8, name, ".weight")) return null;
++    const mod = name[0 .. name.len - ".weight".len];
++    var buf: [256]u8 = undefined;
++    const s = try ck.get(try std.fmt.bufPrint(&buf, "{s}.scales", .{mod}));
++    const b = try ck.get(try std.fmt.bufPrint(&buf, "{s}.biases", .{mod}));
++    return .{ .s = s, .b = b, .l = try core.mlx_affine.layout(w, s, b) };
++}
++
+ const LinKey = struct { m: u64, n: u64, k: u64, f32_out: bool };
+ 
+ /// glm_vision's kernels and the stream they run on.
+@@ -169,7 +189,12 @@ pub const Tower = struct {
+                 try fits(ql, p);
+                 try plans.append(gpa, p);
+                 total += std.mem.alignForward(u64, p.codes, 256) + std.mem.alignForward(u64, p.scales, 256);
+-            } else total += std.mem.alignForward(u64, (try ck.get(name)).bytes.len, 256);
++            } else {
++                if (affineAux(&ck, name)) continue;
++                const raw = try ck.get(name);
++                const bytes = if (try affine(&ck, name, raw)) |q| q.l.rows * q.l.cols * 2 else raw.bytes.len;
++                total += std.mem.alignForward(u64, bytes, 256);
++            }
+         };
+         var t: Tower = .{ .gpa = gpa, .d = d, .lt = try cuda.cublaslt.Library.open(), .mem = try weights.Weights.alloc(d, total, try weights.onHost()), .ql = ql, .inv_freq = try cuda.DeviceBuffer.alloc(d, 16 * 4), .linears = .init(gpa), .ws = undefined };
+         errdefer t.deinit();
+@@ -184,7 +209,16 @@ pub const Tower = struct {
+         defer quant.deinit();
+         for (plans.items) |p| try quant.put(p.module[pre.len..], try t.pack(&ck, p, &at));
+         for (ck.files.items) |f| for (f.names.keys()) |name| if (std.mem.startsWith(u8, name, pre) and quantOf(&recipes, name) == null) {
+-            const ten = try ck.get(name);
++            if (affineAux(&ck, name)) continue;
++            var ten = try ck.get(name);
++            var decoded: ?[]u16 = null;
++            defer if (decoded) |v| gpa.free(v);
++            if (try affine(&ck, name, ten)) |q| {
++                decoded = try core.mlx_affine.decode(gpa, ten, q.s, q.b);
++                ten.dtype = .bf16;
++                ten.shape[ten.rank - 1] = q.l.cols;
++                ten.bytes = std.mem.sliceAsBytes(decoded.?);
++            }
+             if (ten.dtype != .bf16) return error.UnsupportedVisionDType;
+             var bytes = ten.bytes;
+             var perm: []u16 = &.{};
+diff --git a/zig/src/families/glm/cuda_weights.zig b/zig/src/families/glm/cuda_weights.zig
+index fe2679033..24375e663 100644
+--- a/zig/src/families/glm/cuda_weights.zig
++++ b/zig/src/families/glm/cuda_weights.zig
+@@ -43,10 +43,12 @@ pub const Weights = struct {
+     norm: glue.Norm = .{ .bf16 = 0 },
+     head: projection.Proj = .{ .bf16 = 0 }, // [share.vocab][dims]: bf16, or MXFP8 for the lane
+     mtp: ?Mtp = null,
++    tfq3: ?*@import("cuda_tfq3_tp.zig").Store = null,
+     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
+     named: std.ArrayList(Named) = .empty,
+ 
+     pub fn deinit(w: *Weights) void {
++        if (w.tfq3) |s| s.deinit();
+         for (w.buffers.items) |*b| b.free();
+         for (w.named.items) |n| w.gpa.free(n.name);
+         w.buffers.deinit(w.gpa);
+@@ -78,6 +80,8 @@ const Loader = struct {
+     tools: Tools,
+     w: *Weights,
+     ck: *core.Checkpoint,
++    io: std.Io,
++    decoded: std.StringHashMapUnmanaged(struct { tensor: Tensor, values: []u16 }) = .empty,
+     host: std.ArrayList(u8) = .empty,
+     name_buf: [192]u8 = undefined,
+     last: []const u8 = "", // the tensor `get` read last, named when its values are refused
+@@ -86,7 +90,38 @@ const Loader = struct {
+ 
+     pub fn get(L: *Loader, comptime fmt: []const u8, args: anytype) !Tensor {
+         L.last = try std.fmt.bufPrint(&L.name_buf, prefix ++ fmt, args);
+-        return L.ck.get(L.last);
++        return L.readTensor(L.ck, L.last);
++    }
++
++    pub fn clearDecoded(L: *Loader) void {
++        var it = L.decoded.iterator();
++        while (it.next()) |entry| {
++            L.gpa.free(entry.key_ptr.*);
++            L.gpa.free(entry.value_ptr.values);
++        }
++        L.decoded.clearRetainingCapacity();
++    }
++
++    /// Affine residuals are reconstructed once per layer, then cut by the existing TP loader.
++    pub fn readTensor(L: *Loader, ck: *core.Checkpoint, key: []const u8) !Tensor {
++        if (L.decoded.get(key)) |cached| return cached.tensor;
++        const raw = try ck.get(key);
++        if (L.w.tfq3 == null or raw.dtype != .u32 or raw.rank < 2 or !std.mem.endsWith(u8, key, ".weight")) return raw;
++        const module = key[0 .. key.len - ".weight".len];
++        var buf: [256]u8 = undefined;
++        const scales = try ck.get(try std.fmt.bufPrint(&buf, "{s}.scales", .{module}));
++        const biases = try ck.get(try std.fmt.bufPrint(&buf, "{s}.biases", .{module}));
++        const shape = try core.mlx_affine.layout(raw, scales, biases);
++        const values = try core.mlx_affine.decode(L.gpa, raw, scales, biases);
++        errdefer L.gpa.free(values);
++        const owned_key = try L.gpa.dupe(u8, key);
++        errdefer L.gpa.free(owned_key);
++        var tensor = raw;
++        tensor.dtype = .bf16;
++        tensor.shape[tensor.rank - 1] = shape.cols;
++        tensor.bytes = std.mem.sliceAsBytes(values);
++        try L.decoded.put(L.gpa, owned_key, .{ .tensor = tensor, .values = values });
++        return tensor;
+     }
+ 
+     /// Hidden-size norm `fmt` uploaded as `up`: bf16 as stored, or kept float32 for the _f32w kernels.
+@@ -113,6 +148,13 @@ const Loader = struct {
+     pub fn formatOne(L: *Loader, ck: *core.Checkpoint, module: []const u8, wants: []const formats.Format) !formats.Format {
+         var buf: [224]u8 = undefined;
+         const w = try ck.get(try std.fmt.bufPrint(&buf, "{s}.weight", .{module}));
++        if (L.w.tfq3 != null and w.dtype == .u32) {
++            const sc = try ck.get(try std.fmt.bufPrint(&buf, "{s}.scales", .{module}));
++            const bi = try ck.get(try std.fmt.bufPrint(&buf, "{s}.biases", .{module}));
++            _ = try core.mlx_affine.layout(w, sc, bi);
++            for (wants) |want| if (want == .bf16) return .bf16;
++            return error.UnreadableFormat;
++        }
+         const scale_name = try std.fmt.bufPrint(&buf, "{s}.weight_scale", .{module});
+         const s: ?Tensor = if (ck.has(scale_name)) try ck.get(scale_name) else null;
+         const bases_name = try std.fmt.bufPrint(&buf, "{s}.weight_scale.csf0_bases", .{module});
+@@ -242,8 +284,11 @@ const Loader = struct {
+         const wants: []const formats.Format = if (mtp) &.{ .bf16, .fp8_pb, .mxfp8 } else &.{ .bf16, .fp8_pb };
+         var kb: [96]u8 = undefined;
+         const kv_name = try std.fmt.bufPrint(&kb, prefix ++ "layers.{d}.self_attn.kv_b_proj", .{i});
+-        const kv_mx = mtp and (try L.get("layers.{d}.self_attn.kv_b_proj.weight", .{i})).dtype == .f8_e4m3;
+-        try L.format("layers.{d}.self_attn.kv_b_proj", .{i}, if (kv_mx) .mxfp8 else .bf16);
++        const absorbed = L.w.tfq3 != null and L.ck.has(try std.fmt.bufPrint(&kb, prefix ++ "layers.{d}.self_attn.embed_q.weight", .{i}));
++        // bufPrint above reuses kb; kv_name is needed only by the non-absorbed path.
++        _ = try std.fmt.bufPrint(&kb, prefix ++ "layers.{d}.self_attn.kv_b_proj", .{i});
++        const kv_mx = !absorbed and mtp and (try L.get("layers.{d}.self_attn.kv_b_proj.weight", .{i})).dtype == .f8_e4m3;
++        if (!absorbed) try L.format("layers.{d}.self_attn.kv_b_proj", .{i}, if (kv_mx) .mxfp8 else .bf16);
+         const kv_wide: ?formats.mxfp8.Mxfp8 = if (kv_mx) try formats.mxfp8.Mxfp8.read(L.ck, kv_name) else null;
+         const proj = try formats.cutProj(L, prefix, i, &.{ .{ .rel = "self_attn.q_a_proj" }, .{ .rel = "self_attn.kv_a_proj_with_mqa" } }, wants, "layers.{d}.dsa.proj");
+         try L.whole(try L.get("layers.{d}.self_attn.q_a_layernorm.weight", .{i}), .bf16);
+@@ -251,13 +296,25 @@ const Loader = struct {
+         try L.whole(try L.get("layers.{d}.self_attn.kv_a_layernorm.weight", .{i}), .bf16);
+         const kv_norm = try L.put("layers.{d}.dsa.kv_norm", .{i});
+         const q_b = try formats.cutProj(L, prefix, i, &.{.{ .rel = "self_attn.q_b_proj", .rows = .{ h.lo * qk, h.hi * qk } }}, wants, "layers.{d}.dsa.q_b");
+-        const kv_b = try L.get("layers.{d}.self_attn.kv_b_proj.weight", .{i});
+-        const per = qk + c.v_dim; // a head's kv_b rows: its keys, then its values
+-        const total = c.mla_heads * per;
+-        for (h.lo..h.hi) |head| try absorbRows(L, kv_wide, kv_b, kv_name, head * per, head * per + qk, total);
+-        const wk = try L.put("layers.{d}.dsa.absorb.wk", .{i});
+-        for (h.lo..h.hi) |head| try absorbRows(L, kv_wide, kv_b, kv_name, head * per + qk, (head + 1) * per, total);
+-        const wv = try L.put("layers.{d}.dsa.absorb.wv", .{i});
++        const kv: [2]u64 = if (absorbed) blk: {
++            const eq = try L.get("layers.{d}.self_attn.embed_q.weight", .{i});
++            const uo = try L.get("layers.{d}.self_attn.unembed_out.weight", .{i});
++            const keys = try @import("cuda_tfq3_tp.zig").absorbedKeys(L.gpa, eq, c.mla_heads, c.kv_lora, qk, h.lo, h.hi);
++            defer L.gpa.free(keys);
++            try L.host.appendSlice(L.gpa, std.mem.sliceAsBytes(keys));
++            const wk = try L.put("layers.{d}.dsa.absorb.wk", .{i});
++            if (!uo.is(.bf16, &.{ c.mla_heads, c.v_dim, c.kv_lora })) return error.UnexpectedTensor;
++            try L.rows(uo, h.lo, h.hi, c.mla_heads, .bf16);
++            break :blk .{ wk, try L.put("layers.{d}.dsa.absorb.wv", .{i}) };
++        } else blk: {
++            const kv_b = try L.get("layers.{d}.self_attn.kv_b_proj.weight", .{i});
++            const per = qk + c.v_dim;
++            const total = c.mla_heads * per;
++            for (h.lo..h.hi) |head| try absorbRows(L, kv_wide, kv_b, kv_name, head * per, head * per + qk, total);
++            const wk = try L.put("layers.{d}.dsa.absorb.wk", .{i});
++            for (h.lo..h.hi) |head| try absorbRows(L, kv_wide, kv_b, kv_name, head * per + qk, (head + 1) * per, total);
++            break :blk .{ wk, try L.put("layers.{d}.dsa.absorb.wv", .{i}) };
++        };
+         const o = try formats.cutProj(L, prefix, i, &.{.{ .rel = "self_attn.o_proj", .cols = .{ h.lo * c.v_dim, h.hi * c.v_dim } }}, wants, "layers.{d}.dsa.o");
+         const iw: []const formats.Format = if (mtp) &.{ .bf16, .mxfp8 } else &.{.bf16};
+         const kw = try formats.cutProj(L, prefix, i, &.{ .{ .rel = "self_attn.indexer.wk" }, .{ .rel = "self_attn.indexer.weights_proj" } }, iw, "layers.{d}.dsa.index.kw");
+@@ -275,8 +332,8 @@ const Loader = struct {
+             .q_norm = q_norm,
+             .kv_norm = kv_norm,
+             .q_b = q_b,
+-            .wk = wk,
+-            .wv = wv,
++            .wk = kv[0],
++            .wv = kv[1],
+             .o = o,
+             .index = .{ .kw = kw, .gate = gate, .ln_w = ln_w, .ln_b = ln_b, .ape = ape, .qb = qb, .heads = c.i_heads, .d = c.i_dim },
+             .heads = h.len(),
+@@ -334,9 +391,10 @@ const Loader = struct {
+         const s = L.w.share.dense;
+         const d = c.hidden;
+         const mx = !c.exl3 and (try L.get("layers.{d}.mlp.gate_proj.weight", .{i})).dtype == .f8_e4m3; // FP4-Local's
+-        const want: formats.Format = if (c.exl3) .bf16 else if (mx) .mxfp8 else .nvfp4;
++        const full_precision = c.exl3 or L.w.tfq3 != null;
++        const want: formats.Format = if (full_precision) .bf16 else if (mx) .mxfp8 else .nvfp4;
+         inline for (.{ "gate_proj", "up_proj", "down_proj" }) |x| try L.format("layers.{d}.mlp." ++ x, .{i}, want);
+-        const w: mlp.Weights = if (c.exl3) bf16: { // an EXL3 checkpoint keeps its dense layers bf16
++        const w: mlp.Weights = if (full_precision) bf16: { // an EXL3 checkpoint keeps its dense layers bf16
+             inline for (.{ "gate_proj", "up_proj" }) |x| try L.rows(try L.get("layers.{d}.mlp." ++ x ++ ".weight", .{i}), s.lo, s.hi, c.dense_inter, .bf16);
+             const gu = try L.put("layers.{d}.mlp.gu", .{i});
+             try L.cols(try L.get("layers.{d}.mlp.down_proj.weight", .{i}), s.lo, s.hi, .bf16);
+@@ -400,6 +458,7 @@ const Loader = struct {
+                 }
+                 try wb.upload(0, L.host.items);
+                 L.host.clearRetainingCapacity();
++                L.clearDecoded();
+                 try quant.nvfp4(qk, L.stream, wb.ptr, ec, n, k, cb.ptr, sb.ptr, gb.ptr);
+                 try L.stream.synchronize();
+                 try cb.download(0, codes[m * chunk * n * k / 2 ..][0 .. ec * n * k / 2]);
+@@ -438,7 +497,10 @@ const Loader = struct {
+         const count: usize = c.experts;
+         var routed: cuda.experts.Layer = .{ .format = .nvfp4, .up = 0, .down = 0, .width = ni, .dims = d, .experts = count, .limit = c.swiglu_limit };
+         var x3: ?exl3.Experts = null;
+-        if (c.exl3) { // the MTP layer's experts too
++        var tfq: ?cuda.tfq3.MoeLayer = null;
++        if (L.w.tfq3 != null and i < c.layers) {
++            tfq = try L.w.tfq3.?.load(L.io, L.d, i, count, d, c.moe_inter, cut.lo, cut.hi);
++        } else if (c.exl3) { // the MTP layer's experts too
+             x3 = try exl3.load(L, i, count, d, c.moe_inter, cut);
+         } else routed = try L.nvfp4Experts(i);
+         const sh = L.w.share.shared;
+@@ -451,6 +513,7 @@ const Loader = struct {
+             .bias = bias,
+             .routed = routed,
+             .exl3 = x3,
++            .tfq3 = tfq,
+             .count = count,
+             .shared_gu = gu,
+             .shared_down = sd,
+@@ -509,6 +572,7 @@ const Loader = struct {
+     }
+ 
+     pub fn layer(L: *Loader, i: u32) !Layer {
++        defer L.clearDecoded();
+         const c = &L.w.config;
+         const in_norm = try L.norm("layers.{d}.input_layernorm.weight", .{i}, "layers.{d}.in_norm");
+         const post_norm = try L.norm("layers.{d}.post_attention_layernorm.weight", .{i}, "layers.{d}.post_norm");
+@@ -535,11 +599,16 @@ fn recipeTable(r: *const core.modelopt.Recipes) ?*const core.modelopt.Recipes {
+ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: cuda.Stream, tools: Tools, dir: []const u8, c: cfg.Config, share: shard.Share, layers: []const u32, with_mtp: bool) !Weights {
+     var w: Weights = .{ .gpa = gpa, .config = c, .share = share };
+     errdefer w.deinit();
++    if (@import("cuda_tfq3_tp.zig").present(gpa, io, dir)) {
++        if (share.world != 1 and share.world != 2 and share.world != 4) return error.Tfq3Partition;
++        w.tfq3 = try @import("cuda_tfq3_tp.zig").Store.open(gpa, io, d, dir);
++    }
+     var ck = try core.Checkpoint.openModelPrefix(gpa, io, dir, prefix);
+     defer core.checkpoint.cache.close(&ck);
+     var head_ck = try core.Checkpoint.openModelPrefix(gpa, io, dir, "lm_head.");
+     defer core.checkpoint.cache.close(&head_ck);
+-    var L: Loader = .{ .gpa = gpa, .d = d, .stream = stream, .pack_dense = tools.pack_dense, .tools = tools, .w = &w, .ck = &ck };
++    var L: Loader = .{ .gpa = gpa, .d = d, .stream = stream, .pack_dense = tools.pack_dense, .tools = tools, .w = &w, .ck = &ck, .io = io };
++    defer { L.clearDecoded(); L.decoded.deinit(gpa); }
+     defer L.host.deinit(gpa);
+     defer L.staging.deinit();
+     var recipes = try formats.readRecipes(gpa, io, dir);
+@@ -549,9 +618,11 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, stream: c
+     try @import("cuda_load_ahead.zig").layers(&L, prefix, layers, w.layers);
+     try L.whole(try L.get("embed_tokens.weight", .{}), .bf16);
+     w.embed = try L.put("embed", .{});
++    L.clearDecoded();
+     w.norm = try L.norm("norm.weight", .{}, "norm");
+     const vocab: formats.Part = .{ .rel = "lm_head", .rows = .{ share.vocab.lo, share.vocab.hi } };
+     w.head = try formats.cut(&L, &head_ck, &.{"lm_head"}, &.{vocab}, &.{ .bf16, .mxfp8 }, "head", .{});
++    L.clearDecoded();
+     if (with_mtp and c.mtp > 0) w.mtp = try @import("cuda_mtp_load.zig").load(&L, &head_ck);
+     return w;
+ }
+@@ -588,3 +659,5 @@ test "an empty mixed recipe table cannot make an undeclared NVFP4 projection loo
+     l.recipes = null;
+     try std.testing.expectEqual(formats.Format.nvfp4, try formats.of(l.declaredAs("m"), stored));
+ }
++
++test { _ = @import("cuda_tfq3_tp.zig"); }
