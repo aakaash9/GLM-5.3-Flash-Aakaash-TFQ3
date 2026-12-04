@@ -14,7 +14,6 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 source ./scripts/prepare.sh
 source ./scripts/tp4.sh
 source ./scripts/banner.sh
-python3 -B scripts/check-tfq3-runtime.py
 read_nvidia_ring
 validate_config
 set_image
@@ -58,7 +57,7 @@ fi
 build_serve_args() {
   local -a extra=()
   SERVE_ARGS=(--name "$SERVED_NAME" --host "$HOST" --port "$PORT" --context "$1" --parallel "$PARALLEL"
-    --max-tokens "$MAX_TOKENS" --kv-cache "$KV" --no-update-check)
+    --max-tokens "$MAX_TOKENS" --kv-cache "$KV" --no-update-check --rank-secret /run/tensorfold-rank.key)
   if [[ "$THINKING" == 1 ]]; then SERVE_ARGS+=(--thinking); else SERVE_ARGS+=(--no-thinking); fi
   [[ -z "$REASONING_EFFORT" ]] || SERVE_ARGS+=(--reasoning-effort "$REASONING_EFFORT")
   [[ "$VISION" != 1 ]] || SERVE_ARGS+=(--vision --vision-max-images "$VISION_MAX_IMAGES")
@@ -100,7 +99,7 @@ build_env_args() {
   [[ -z "$HOST_CACHE_GIB" ]] || ENV_ARGS+=(-e "TF_GLM_HOST_CACHE_GIB=$HOST_CACHE_GIB")
   [[ -z "$PREFILL_BUDGET" ]] || ENV_ARGS+=(-e "TENSORFOLD_PREFILL_BUDGET=$PREFILL_BUDGET")
   [[ "$CACHE_FIRST" != 1 ]] || ENV_ARGS+=(-e "TF_PROMPT_CACHE_FIRST=1")
-  [[ "$L2PF" != 1 ]] || ENV_ARGS+=(-e "TF_GLM_L2PF=1")
+  [[ "$L2PF" == auto ]] || ENV_ARGS+=(-e "TF_GLM_L2PF=$L2PF")
   [[ "$EXTRA_EOS" == none ]] || ENV_ARGS+=(-e "TF_EXTRA_EOS=$EXTRA_EOS")
   [[ "$THINK_OFF_SPLIT" == 0 ]] || ENV_ARGS+=(-e "TF_THINK_OFF_SPLIT=$THINK_OFF_SPLIT")
   PASS_ENV=()
@@ -159,9 +158,13 @@ launch() {
   mkdir -p "$RUN_LOG_DIR" "$CACHE_DIR/home"
   [[ "$LEARN_GIB" == 0 ]] || mkdir -p "$CACHE_DIR/learn"
   ln -sfn -- "$RUN_LOG_DIR" "$LOG_DIR/current"
+  KEY_FILE="$STATE_DIR/rank.key"
+  (umask 077; head -c 48 /dev/urandom > "$KEY_FILE")
   for i in 3 2 1; do
     wssh_n "$i" mkdir -p "${WORKER_CACHE[i]}/home" "${WORKER_STATE[i]}" \
       || fail E_START "Could not create ${WORKER_CACHE[i]} on $(whost "$i")."
+    wssh_n "$i" sh -c 'umask 077; cat > "$1"' sh "${WORKER_STATE[i]}/rank.key" < "$KEY_FILE" \
+      || fail E_START "Could not provision the rank secret for rank $i."
     tp4_rank_env "$i"
     tp4_worker_mounts "$i"
     write_worker_env "$i"
@@ -171,7 +174,7 @@ launch() {
     done
     [[ -z "$WENV_FILE" ]] || worker_env+=(--env-file "$WENV_FILE")
     user_args=(); [[ -z "$CONTAINER_USER" ]] || user_args=(--user "$(tp4_container_user "$i")")
-    wcmd=(docker run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-aakaash-tfq3-public --label "tf.patches=$PATCHES_HASH"
+    wcmd=(docker run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-aakaash-tfq3-v138 --label "tf.patches=$PATCHES_HASH"
       --init --restart=no "${RUN_ARGS[@]}" "${user_args[@]}" "${worker_env[@]}" "${RANK_ENV[@]}" "${WMOUNTS[@]}"
       --entrypoint "$TF_BIN" "$IMAGE" serve "$CONTAINER_MODEL_DIR" "${SERVE_ARGS[@]}")
     if ! wssh_n "$i" "${wcmd[@]}" >/dev/null; then
@@ -183,10 +186,10 @@ launch() {
   done
   tp4_rank_env 0
   user_args=(); [[ -z "$CONTAINER_USER" ]] || user_args=(--user "$CONTAINER_USER")
-  mounts=(-v "$HF_HUB_CACHE:/hf-cache:ro")
+  mounts=(-v "$HF_HUB_CACHE:/hf-cache:ro" -v "$KEY_FILE:/run/tensorfold-rank.key:ro")
   [[ -z "$TEMPLATE_FILE" ]] || mounts+=(-v "$TEMPLATE_FILE:/templates/chat_template.jinja:ro")
   mounts+=(-v "$CACHE_DIR:/state")
-  cmd=(docker run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-aakaash-tfq3-public --label "tf.patches=$PATCHES_HASH"
+  cmd=(docker run -d --name "$CONTAINER_NAME" --label tf.recipe=glm53-aakaash-tfq3-v138 --label "tf.patches=$PATCHES_HASH"
     --init --restart=no "${RUN_ARGS[@]}" "${user_args[@]}" "${ENV_ARGS[@]}" "${RANK_ENV[@]}" "${mounts[@]}"
     --entrypoint "$TF_BIN" "$IMAGE" serve "$CONTAINER_MODEL_DIR" "${SERVE_ARGS[@]}")
   "${cmd[@]}" >/dev/null || { fail E_START 'Docker could not launch rank 0. Check its error and rerun.'; }
@@ -300,7 +303,8 @@ printf 'Drafter %s | vision %s | reserve %s GiB | port %s | prefill exchange %s\
   "$DRAFTER" "$VISION" "$MEMORY_RESERVE_GIB" "$PORT" "$PREFILL_REDUCE"
 
 if [[ "$DRY_RUN" == 1 ]]; then
-  log "Image: $IMAGE (reuse if present, otherwise build here and distribute to the workers)."
+  prepare_image
+  tp4_ship_image
   log "Mount each rank's Hugging Face hub at /hf-cache read-only."
   build_serve_args "$CTX"
   show_ranks
@@ -351,13 +355,6 @@ if [[ -n "$mine" ]]; then
   at_least "$mine" "$MIN_AVAIL_GIB" || fail E_MEMORY "This Spark has $mine GiB available; MIN_AVAIL_GIB=$MIN_AVAIL_GIB is required. Stop whatever else holds its memory and try again."
 else warn W_RAM 'Cannot read MemAvailable on this Spark.'; fi
 tp4_worker_memory
-if ! image_ready; then
-  docker_root=$(docker info --format '{{.DockerRootDir}}') || fail E_DISK 'Cannot locate Docker storage.'
-  free=$(df -Pk -- "$docker_root" | awk 'END {printf "%d\n", $4 / 1048576}')
-  (( free >= IMAGE_FREE_GIB )) || fail E_DISK "Need $IMAGE_FREE_GIB GiB free under $docker_root for the image build; only $free GiB available."
-fi
-log '[I_DISK] Enough disk space on this Spark for what is still missing.'
-tp4_worker_disk
 python3 - "$HOST" "$PORT" "$NCCL_PORT" <<'PY' || fail E_PORT "Port $PORT or $NCCL_PORT-$((NCCL_PORT + 1)) is already in use. Inspect the existing service before starting GLM."
 import socket, sys
 host, port, nccl = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
@@ -370,9 +367,9 @@ PY
 log "[I_PORT] Port $PORT and $NCCL_PORT-$((NCCL_PORT + 1)) are free."
 
 
-step 2 "Build or reuse the pinned TensorFold image ($PATCH_COUNT patches)"
+step 2 'Build or reuse the pinned TensorFold 1.3.8 runtime on Spark One'
 prepare_image
-step 3 'Make the same runtime image available on each worker'
+step 3 'Distribute the runtime and verify matching worker images'
 tp4_ship_image
 step 4 'Prepare the reasoning template and rank settings'
 if [[ "$CHAT_TEMPLATE" == auto && "$EFFORT_LINE" == thinking ]]; then effort_template; fi

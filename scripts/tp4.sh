@@ -29,7 +29,7 @@ wfn_n() {
 # Filled by tp4_probe_workers: each worker's home (its cache and state live under it: the workers may be other logins
 # than this Spark's), uid:gid and host name.
 declare -a WORKER_HOME=() WORKER_UG=() WORKER_NAME=() WORKER_CACHE=() WORKER_STATE=()
-TP4_WORKER_CACHE_REL='.cache/glm53-flash-tfq3-public/zig-home'
+TP4_WORKER_CACHE_REL='.cache/glm53-flash-tfq3-v138/zig-home'
 declare -a WORKER_HUB=()
 tp4_nvidia_ready() {
   local runtimes
@@ -90,20 +90,11 @@ tp4_worker_memory() {
       || fail E_MEMORY "$(whost "$i") has $theirs GiB available; MIN_AVAIL_GIB=$MIN_AVAIL_GIB is required. Stop whatever else holds its memory and try again."
   done
 }
-tp4_worker_disk() {
-  local i root free
-  for i in $(worker_ids); do
-    if wssh_n "$i" docker image inspect "$IMAGE" >/dev/null 2>&1; then continue; fi
-    root=$(wssh_n "$i" docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)
-    free=$(wssh_n "$i" df -Pk -- "$root" 2>/dev/null | awk 'END {printf "%d\n", $4 / 1048576}')
-    [[ "$free" =~ ^[0-9]+$ ]] || { warn W_DISK "Cannot read $(whost "$i")'s free disk space; the start goes on."; continue; }
-    (( free >= IMAGE_FREE_GIB )) || fail E_DISK "$(whost "$i") needs about $IMAGE_FREE_GIB GiB free for the image; it has $free GiB on $root."
-    log "[I_DISK] $(whost "$i") has $free GiB free for the image."
-  done
+tp4_image_ident() {
+  local reply
+  reply=$(wssh_n "$1" docker image inspect -f "$IMAGE_IDENT" "$2" 2>/dev/null) || { echo missing; return; }
+  sha256sum <<< "$reply" | cut -c1-64
 }
-
-# --- the image on every Spark --------------------------------------------------------------------------------------------
-tp4_image_ident() { local s; s=$(wssh_n "$1" docker image inspect -f "$IMAGE_IDENT" "$2" 2>/dev/null) && sha256sum <<<"$s" | cut -c1-64 || echo missing; }
 # Every worker runs the very image this Spark holds; a missing or different copy is streamed there (docker save | ssh
 # docker load), over the management connection.
 tp4_ship_image() {
@@ -127,6 +118,7 @@ tp4_ship_image() {
     log "[I_IMAGE] $(whost "$i") now runs this image ($IMAGE, ${here:0:12})."
   done
 }
+
 
 
 declare -a NODE_DEV=() NODE_HCAS=() NODE_GID=()
@@ -199,7 +191,7 @@ tp4_prepare_worker_weights() {
 # A read-only hub mount keeps snapshot-to-blob links valid in the container at the same path on every rank.
 tp4_worker_mounts() {
   local i=$1
-  WMOUNTS=(-v "${WORKER_HUB[i]}:/hf-cache:ro")
+  WMOUNTS=(-v "${WORKER_HUB[i]}:/hf-cache:ro" -v "${WORKER_STATE[i]}/rank.key:/run/tensorfold-rank.key:ro")
   if [[ -n "$TEMPLATE_FILE" ]]; then
     [[ "$DRY_RUN" == 1 ]] || wssh_n "$i" tee "${WORKER_STATE[i]}/chat_template.jinja" < "$TEMPLATE_FILE" >/dev/null \
       || fail E_START "Could not place the chat template on $(whost "$i")."

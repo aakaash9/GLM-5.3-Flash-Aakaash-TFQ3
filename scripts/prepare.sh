@@ -33,6 +33,7 @@ validate_config() {
   [[ "$MODEL_ID" == aakaashj/GLM-5.3-Flash-Uncensored-Aakaash-TFQ3 && "$MODEL_REVISION" =~ ^[0-9a-f]{40}$ ]] || fail E_CONFIG 'Set the published GLM model ID and pinned revision.'
   [[ "$DFLASH2_ID" == incoai/GLM-5.3-Flash-DFlash2 && "$DFLASH2_REVISION" =~ ^[0-9a-f]{40}$ ]] || fail E_CONFIG 'Set the published DFlash2 model ID and pinned revision.'
   [[ "$MODEL_DIR" == "$HF_HUB_CACHE/models--${MODEL_ID//\//--}/snapshots/$MODEL_REVISION" && "$DFLASH2_DIR" == "$HF_HUB_CACHE/models--${DFLASH2_ID//\//--}/snapshots/$DFLASH2_REVISION" ]] || fail E_CONFIG 'Expected Hugging Face cache snapshot paths for the model and drafter.'
+  [[ "$WITH_VIDEO" =~ ^[01]$ ]] || fail E_CONFIG 'WITH_VIDEO must be 0 or 1.'
   [[ "$DRY_RUN" =~ ^[01]$ ]] || fail E_CONFIG 'DRY_RUN must be 0 or 1.'
   [[ "$DRAFTER" =~ ^(dflash2|mtp|none)$ ]] || fail E_CONFIG 'DRAFTER must be dflash2, mtp or none.'
   [[ "$KV" =~ ^(fp8|bf16)$ ]] || fail E_CONFIG 'KV must be fp8 or bf16 (--kv-cache).'
@@ -42,7 +43,7 @@ validate_config() {
     [[ "${!key}" =~ ^(bf16|q8|q6|q4)$ ]] || fail E_CONFIG "$key must be bf16, q8, q6 or q4 (TF_GLM_${key}_BITS 16, 8, 6 or 4)."
   done
   for key in MAX_TOKENS PORT NCCL_PORT LOG_KEEP WAIT_TIMEOUT SMOKE_TIMEOUT STOP_TIMEOUT \
-             MIN_AVAIL_GIB IMAGE_FREE_GIB CONTEXT_MAX SM NCCL_CHANNELS ROCE_MAX_KB; do
+             MIN_AVAIL_GIB CONTEXT_MAX SM NCCL_CHANNELS ROCE_MAX_KB; do
     [[ "${!key}" =~ ^[1-9][0-9]*$ ]] || fail E_CONFIG "$key must be a positive integer."
   done
   [[ "$PARALLEL" == auto || ( "$PARALLEL" =~ ^[1-9][0-9]*$ && PARALLEL -le 64 ) ]] || fail E_CONFIG 'PARALLEL must be auto or 1-64.'
@@ -76,11 +77,10 @@ validate_config() {
   [[ "$CACHE_FIRST" == 0 ]] || { [[ -n "$PROMPT_CACHE_GIB" ]] && at_least "$PROMPT_CACHE_GIB" 1; } \
     || fail E_CONFIG 'CACHE_FIRST=1 sets PROMPT_CACHE_GIB aside first: set PROMPT_CACHE_GIB to the GiB to keep (1 or more).'
   is_number "$LEARN_GIB" || fail E_CONFIG 'LEARN_GIB must be a number of GiB (0: off).'
-  [[ "$L2PF" =~ ^[01]$ ]] || fail E_CONFIG 'L2PF must be 0 or 1 (TF_GLM_L2PF).'
+  [[ "$L2PF" =~ ^(auto|0|1)$ ]] || fail E_CONFIG 'L2PF must be auto, 0 or 1 (TF_GLM_L2PF).'
   is_number "$LEARN_MIN_FREE_GIB" || fail E_CONFIG 'LEARN_MIN_FREE_GIB must be a number of GiB.'
   [[ -z "$PROMPT_CACHE_MIN_GIB" ]] || is_number "$PROMPT_CACHE_MIN_GIB" \
     || fail E_CONFIG 'PROMPT_CACHE_MIN_GIB must be empty (no check) or a number of GiB.'
-  [[ "$WITH_VIDEO" =~ ^[01]$ ]] || fail E_CONFIG 'WITH_VIDEO must be 0 or 1.'
 
   [[ "$KV_SHARD" == 0 ]] || fail E_CONFIG 'This four-rank recipe requires KV_SHARD=0.'
   [[ "$PREFILL_REDUCE" =~ ^(ring|gather)$ && "$RING_NCCL_ALGO" == Ring && "$ROCE_RING" == off ]] || fail E_CONFIG 'Use NCCL Ring with PREFILL_REDUCE=ring or gather and ROCE_RING=off.'
@@ -101,7 +101,6 @@ validate_config() {
     [[ "$path" == /* && "$path" != *:* && "$path" != *$'\n'* && "$path" != *,* ]] || fail E_CONFIG "$key requires an absolute path without colons, commas or newlines."
   done
 }
-# Build identity includes the Dockerfile, ordered patches, compiler and engine pins.
 image_inputs() {
   (cd "$REPO_ROOT" && { [[ ! -f docker/Dockerfile ]] || printf 'docker/Dockerfile\0'
     find patches/engine -maxdepth 1 -type f -name '*.patch' -print0 2>/dev/null | LC_ALL=C sort -z; } | tr '\0' '\n')
@@ -114,7 +113,7 @@ set_image() {
   PATCHES_HASH=$({
     printf 'TF_REPO=%s\nTF_REF=%s\nZIG_VERSION=%s\nZIG_SHA256=%s\nSM=%s\nZIG_CPU=%s\nNCCL_WHEEL=%s\n' "$TF_REPO" "$TF_REF" "$ZIG_VERSION" "$ZIG_SHA256" "$SM" "$ZIG_CPU" "$NCCL_WHEEL"
     for f in "${IMAGE_FILES[@]}"; do [[ -n "$f" ]] || continue; printf '\0%s\0' "$f"; cat -- "$REPO_ROOT/$f"; done
-    [[ "$WITH_VIDEO" != 1 ]] || printf '\0WITH_VIDEO=1\0'  # its own tag; the default's hash is as it was
+    printf '\0WITH_VIDEO=%s\0DOCKER_BUILD_FLAGS=%s\0' "$WITH_VIDEO" "$DOCKER_BUILD_FLAGS"
   } | sha256sum | cut -c1-12)
   IMAGE=${IMAGE:-$IMAGE_REPO:$PATCHES_HASH}
 }
@@ -137,26 +136,21 @@ prepare_image() {
   fi
   if [[ "$DRY_RUN" != 1 ]]; then
     if image_ready; then log "Image is ready: $IMAGE (tf.patches=$PATCHES_HASH)"; return; fi
-    local other
-    other=$(docker images -q --filter "label=tf.patches=$PATCHES_HASH" | head -n1)
-    if [[ -n "$other" ]]; then
-      docker tag "$other" "$IMAGE" || fail E_IMAGE "Cannot tag image $other as $IMAGE."
-      log "Image is ready: $other tagged $IMAGE (tf.patches=$PATCHES_HASH)"; return
+    if docker image inspect "$IMAGE" >/dev/null 2>&1; then
+      fail E_IMAGE "Image $IMAGE belongs to different build inputs. Clear the IMAGE override or choose an unused tag."
     fi
   else
     log "Skipped when an image labelled tf.patches=$PATCHES_HASH exists (docker image inspect $IMAGE):"
   fi
   log "Build $IMAGE: TensorFold ${TF_REF:0:12} with $PATCH_COUNT engine patches, Zig $ZIG_VERSION, sm_$SM."
-  run docker build -f "$REPO_ROOT/docker/Dockerfile" -t "$IMAGE" --label "tf.patches=$PATCHES_HASH" \
+  run docker build "${build_flags[@]}" -f "$REPO_ROOT/docker/Dockerfile" -t "$IMAGE" --label "tf.patches=$PATCHES_HASH" \
     --build-arg "TF_REPO=$TF_REPO" --build-arg "TF_REF=$TF_REF" --build-arg "ZIG_VERSION=$ZIG_VERSION" \
     --build-arg "ZIG_SHA256=$ZIG_SHA256" --build-arg "SM=$SM" --build-arg "PATCHES_HASH=$PATCHES_HASH" \
     --build-arg "ZIG_CPU=$ZIG_CPU" ${NCCL_WHEEL:+--build-arg "NCCL_WHEEL=$NCCL_WHEEL"} --build-arg "WITH_VIDEO=$WITH_VIDEO" \
-    "${build_flags[@]}" "$REPO_ROOT" || fail E_IMAGE 'Image build failed. Check disk space, network access and the first build error.'
+    "$REPO_ROOT" || fail E_IMAGE 'Image build failed. Check disk space, network access and the first build error.'
   run docker run --rm --network none --entrypoint "$TF_BIN" "$IMAGE" --version \
     || fail E_IMAGE "The built image has no working $TF_BIN."
 }
-
-
 
 # Runs locally or via SSH. Only metadata and file presence are checked.
 check_cached_weights() {

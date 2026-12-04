@@ -1,27 +1,15 @@
-# TensorFold native (Zig) CUDA server for GLM-5.3-Flash EXL3 on NVIDIA DGX Spark (GB10, sm_121, aarch64).
-#
-# One rank per Spark: this image runs on both, and the two ranks reach each other over the Sparks' ConnectX-7 link
-# (NCCL's IB transport, plus the engine's own RoCE all-gather path in zig/src/cuda/roce.zig). That path dlopens
-# libibverbs at run time, so the runtime stage carries rdma-core and the mlx5 provider.
-#
-# Build context: the recipe repository root (this file is docker/Dockerfile; patches/engine/*.patch are COPYed).
-#   docker build -f docker/Dockerfile \
-#     --build-arg TF_REPO=https://github.com/ashhart/TensorFold.git \
-#     --build-arg TF_REF=<40-hex commit> \
-#     --build-arg ZIG_VERSION=0.17.0 --build-arg ZIG_SHA256=<sha256 of zig-aarch64-linux-0.17.0.tar.xz> \
-#     --build-arg SM=121 --build-arg PATCHES_HASH=<hash> -t tensorfold-glm53-spark:<tag> .
-# See docker/README.md.
-#
-# ZIG_CPU defaults to `native`: build this image on a DGX Spark (or pass ZIG_CPU=baseline to run it elsewhere).
+# syntax=docker/dockerfile:1
+# TensorFold 1.3.8 CUDA runtime for GLM routed TFQ3 on four Linux ARM64 DGX Sparks.
+# Build from the recipe root. The launcher supplies the pinned source and image label.
 
-ARG CUDA_VERSION=13.3.1
-ARG UBUNTU=ubuntu24.04
+ARG CUDA_DEVEL_IMAGE=nvidia/cuda:13.3.1-devel-ubuntu24.04@sha256:4ff859525f99de5782aa73607ce24219b07dddd48d12b97c1c301d7e1cfb0a87
+ARG CUDA_RUNTIME_IMAGE=nvidia/cuda:13.3.1-runtime-ubuntu24.04@sha256:63da350831208559df18c7b8f3e0d5d1c984eaa815cdde690aacd6606cd0cb11
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Toolchain: CUDA devel (nvcc 13.3, g++ 13 as nvcc's host compiler) plus git/curl/cmake/nasm and Zig.
-FROM nvidia/cuda:${CUDA_VERSION}-devel-${UBUNTU} AS toolchain
+FROM ${CUDA_DEVEL_IMAGE} AS toolchain
 ARG ZIG_VERSION=0.17.0
-ARG ZIG_SHA256
+ARG ZIG_SHA256=9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8
 ARG ZIG_ARCH=aarch64
 ARG ZIG_URL=https://ziglang.org/download/${ZIG_VERSION}/zig-${ZIG_ARCH}-linux-${ZIG_VERSION}.tar.xz
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -83,7 +71,7 @@ RUN git clone -q --depth 1 --branch "${XGRAMMAR_TAG}" --recurse-submodules "${XG
  && test "$(git -C /src/xgrammar describe --tags --exact-match)" = "${XGRAMMAR_TAG}"
 
 ARG TF_REPO=https://github.com/ashhart/TensorFold.git
-ARG TF_REF
+ARG TF_REF=fb00ac31e4823c7370006a51f60b2727c997a205
 WORKDIR /src/tensorfold
 RUN test -n "${TF_REF}" || { echo "TF_REF build arg is required" >&2; exit 1; } \
  && git init -q . \
@@ -108,12 +96,12 @@ RUN shopt -s nullglob \
 ARG ZIG_VERSION=0.17.0
 ARG SM=121
 ARG ZIG_CPU=native
-ARG ZIG_JOBS=
+ARG ZIG_JOBS=6
 ARG STRIP=false
 # TOOLS=1 adds `zig build install`: the CUDA dev CLI (bin/tensorfold: run, digest, kl, ...), tf-cuda-test (GPU kernel
 # suites, including `roce-gather`, which checks this pair's RoCE all-gather against NCCL's), tf-tp-test and
 # tf-tp-watch-check. It costs ~4 more minutes (tf-cuda-test is the longest Zig compile).
-ARG TOOLS=1
+ARG TOOLS=0
 ARG PREFIX=/opt/tensorfold
 # Every build compiles all kernels and executables again: upstream's build runs `nvcc --version` as a side-effect step
 # whose output feeds every fatbin's cache key, so Zig's cache never hits across invocations. Only Zig's global cache
@@ -190,16 +178,16 @@ RUN mkdir -p /opt/nccl \
 # host driver through the NVIDIA container runtime (--gpus). The native engine uses no cuDNN.
 # rdma-core adds libibverbs plus the mlx5 provider, which the engine's RoCE all-gather dlopens; without them (or
 # without --device /dev/infiniband) every gather simply stays on NCCL.
-FROM nvidia/cuda:${CUDA_VERSION}-runtime-${UBUNTU} AS runtime
+FROM ${CUDA_RUNTIME_IMAGE} AS runtime
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ENV DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
 ARG PREFIX=/opt/tensorfold
 ARG TF_REPO
-ARG TF_REF
+ARG TF_REF=fb00ac31e4823c7370006a51f60b2727c997a205
 ARG SM=121
 ARG ZIG_VERSION=0.17.0
 ARG PATCHES_HASH=dev
-ARG NCCL_MIN=2.30.0
+ARG NCCL_MIN=2.30.7
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libibverbs1 ibverbs-providers rdma-core \
  && rm -rf /var/lib/apt/lists/*
@@ -236,7 +224,8 @@ RUN shopt -s nullglob \
       name="${exe##*/}"; [[ "${name}" == tensorfold ]] && name=tensorfold-cuda; ln -s "${exe}" "/usr/local/bin/${name}"; \
     done \
  && tensorfold-native --version
-LABEL tf.patches="${PATCHES_HASH}" \
+LABEL org.opencontainers.image.revision="${TF_REF}" \
+      tf.patches="${PATCHES_HASH}" \
       tf.engine="zig" \
       tf.ref="${TF_REF}" \
       tf.repo="${TF_REPO}" \

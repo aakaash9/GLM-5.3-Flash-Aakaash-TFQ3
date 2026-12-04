@@ -31,6 +31,7 @@ if [[ -n "${GLM_MEMGUARD_HEAD_ID:-}" && "${PUBLIC_IDS[0]}" != "$GLM_MEMGUARD_HEA
   exit 0
 fi
 if [[ -z "${PUBLIC_IDS[0]}${PUBLIC_IDS[1]}${PUBLIC_IDS[2]}${PUBLIC_IDS[3]}" ]]; then
+  rm -f -- "$STATE_DIR/rank.key"
   log "No $CONTAINER_NAME containers to stop."
   exit 0
 fi
@@ -71,7 +72,7 @@ for rank in 0 1 2 3; do
   [[ -n "$id" ]] || continue
   rank_docker "$rank" rm "$id" >/dev/null || fail E_STOP "Could not remove the stopped rank $rank container."
   if (( rank != 0 )); then
-    wssh_n "$rank" sh -c 'rm -f -- "$HOME/$1/state/rank.env"' sh "$TP4_WORKER_CACHE_REL" || warn W_STOP "Could not remove rank $rank's temporary environment."
+    wssh_n "$rank" sh -c 'rm -f -- "$HOME/$1/state/rank.env" "$HOME/$1/state/rank.key"' sh "$TP4_WORKER_CACHE_REL" || warn W_STOP "Could not remove rank $rank's temporary environment."
   fi
 done
 if [[ -L "$LOG_DIR/current" && "$(readlink -f "$LOG_DIR/current")" == "$run_dir" ]]; then
@@ -85,4 +86,5 @@ archives = sorted(Path(sys.argv[1]).glob("glm53-tfq3-tp4-*.tar.gz"), key=lambda 
 for path in archives[int(sys.argv[2]):]:
     path.unlink()
 PY
+rm -f -- "$STATE_DIR/rank.key"
 log "Stopped the GLM ranks. Logs: $archive"

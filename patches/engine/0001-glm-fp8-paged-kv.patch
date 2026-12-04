@@ -1,0 +1,1698 @@
+diff --git a/docs/profiles.md b/docs/profiles.md
+index ef39e507..4eb00207 100644
+--- a/docs/profiles.md
++++ b/docs/profiles.md
+@@ -246,13 +246,14 @@ can still refuse startup. The line is printed again when an idle engine reloads.
+ | --- | --- | --- | --- |
+ | Unset or exactly `auto` | Window per stream | Pool pages | Window per stream |
+ | Exactly `off` or `0` | Window per stream | Window per stream | Window per stream |
+-| Every other value | Pool pages | Pool pages | Refused with `Fp8OnPages` |
++| Every other value | Pool pages | Pool pages | Pool pages |
+ 
+ These are the existing parser rules, including empty text, `all`, `false`, uppercase spellings and whitespace counting
+ as `on`. Prefer `auto`, `off` or `on` explicitly. The family line normalizes these choices and never echoes arbitrary
+-input; the registry line shows bounded, escaped raw overrides. FP8 refusals keep their existing error and peer
+-notification behavior, and do not print a resolved selection. No paging or FP8 qualification is added by this report;
+-the existing BF16 paging evidence is [#1322](https://github.com/ashhart/TensorFold/pull/1322).
++input; the registry line shows bounded, escaped raw overrides. `TF_GLM_KV_HOST=1` with FP8 is refused before the
++selection report or engine construction; peer notification carries `GlmFp8HostKvUnsupported`. The existing BF16
++paging evidence is [#1322](https://github.com/ashhart/TensorFold/pull/1322); paged-FP8 qualification is tracked in
++the [paged-FP8 recipe](recipes/glm-fp8-pages.md).
+ 
+ ## Further profile work
+ 
+diff --git a/docs/recipes/glm-fp8-pages.md b/docs/recipes/glm-fp8-pages.md
+new file mode 100644
+index 00000000..5d47656e
+--- /dev/null
++++ b/docs/recipes/glm-fp8-pages.md
+@@ -0,0 +1,32 @@
++# GLM CUDA paged FP8 compatibility
++
++`TF_KV_PAGES=on` with `--kv-cache fp8` uses the existing E4M3 row quantization and attention arithmetic through
++the stream's page table. Each layer's page part holds 512 rows of codes, their FP32 scales, then BF16 pooled keys.
++The existing automatic FP8 selection keeps contiguous windows. FP8 with host-KV gather remains refused.
++
++The change covers page geometry, constructors, write/read launch arguments, logical sparse token positions and
++snapshot code/scale spans, including shared-prefix skipping. It retains the existing MTP page part.
++It introduces no new setting or default.
++
++## Reproduction
++
++Use the Zig version in `.zig-version`. These checks use synthetic inputs and recording CUDA calls:
++
++```sh
++zig build test-glm-startup-host test-glm-fp8-kv-host test-glm-pages-host \
++  test-glm-page-contract-host test-glm-snapshots-host test-glm-admission-host \
++  compile-glm-native-open compile-glm-fp8-gate-host
++```
++
++These checks inspect startup refusal before construction, page geometry, constructors, launch ABIs, logical sparse
++token units, shuffled snapshot scales, numerical-case registration and the three paged-FP8 resource records.
++
++## Synthetic device reference
++
++The existing CUDA runner's `glm-ref` command calls `glm_ref_fp8_pages.zig` through `glm_ref_fp8.zig`.
++Build the runner with real CUDA images using the repository's normal CUDA build before running it on a free device.
++`compile-glm-fp8-gate-host` compiles the same reference with inert images and performs no GPU execution.
++
++The paged reference uses 513 keys, page table `[2, 0]`, a nonzero layer offset and an untouched physical-page guard.
++It compares code and scale bytes with contiguous E4M3, then compares dense and sparse attention at both 16-head and
++32-head dispatch widths. A sparse row with zero selected keys preserves its output.
+diff --git a/zig/glm_pages_host.zig b/zig/glm_pages_host.zig
+index cd37e800..ce42f1fa 100644
+--- a/zig/glm_pages_host.zig
++++ b/zig/glm_pages_host.zig
+@@ -316,10 +316,9 @@ const Open = struct {
+     var phase: usize = 0;
+     fn after(_: void) !void {
+         return switch (phase) {
+-            0 => error.Fp8OnPages,
+-            1 => error.DrafterNeedsDrafts,
+-            2 => error.LinkRefused,
+-            3 => error.RoomRefused,
++            0 => error.DrafterNeedsDrafts,
++            1 => error.LinkRefused,
++            2 => error.RoomRefused,
+             else => {},
+         };
+     }
+@@ -354,7 +353,7 @@ fn imageOwner(f: *Fixture) !*glm.images.Images {
+ }
+ 
+ test "GLM pages: every post-image startup refusal drains and frees the actual image owner exactly once" {
+-    for (0..4) |phase| {
++    for (0..3) |phase| {
+         var f: Fixture = undefined;
+         try f.prepare();
+         defer f.freeSequences();
+@@ -373,7 +372,7 @@ test "GLM pages: every post-image startup refusal drains and frees the actual im
+         try t.expectEqual(@as(usize, 1), F.unloads);
+         F.fail_wait = false;
+         f.e.images = try imageOwner(&f);
+-        Open.phase = 4;
++        Open.phase = 3;
+         try glm.open_owner.finish(&f.e, {}, Open.after);
+         f.e.images.?.deinit();
+         f.e.images = null;
+diff --git a/zig/kernels/cuda/common/mla.cuh b/zig/kernels/cuda/common/mla.cuh
+index 5606363b..dda10940 100644
+--- a/zig/kernels/cuda/common/mla.cuh
++++ b/zig/kernels/cuda/common/mla.cuh
+@@ -78,11 +78,15 @@ __device__ void chunks_wide(const __nv_bfloat16* qa, const __nv_bfloat16* lc, co
+       const int64_t src = ok ? (sparse ? (int64_t)tok[r * w + ki] : ki) : 0;
+       if constexpr (FP8) {
+         const unsigned char* codes = reinterpret_cast<const unsigned char*>(lc);
+-        const float row_scale = ok ? scales[src] : 1.0f;
++        const int64_t page = pt && ok ? (int64_t)pt[src / CH] * pstep : 0;
++        const int64_t row = pt ? src % CH : src;
++        codes += page;
++        const float* scale_at = reinterpret_cast<const float*>(reinterpret_cast<const unsigned char*>(scales) + page);
++        const float row_scale = ok ? scale_at[row] : 1.0f;
+ #pragma unroll
+         for (int j = 0; j < 8; j += 2) {
+-          const uint16_t bits = ok ? (uint16_t)codes[src * LW + u * 8 + j] |
+-                                        ((uint16_t)codes[src * LW + u * 8 + j + 1] << 8) : 0;
++          const uint16_t bits = ok ? (uint16_t)codes[row * LW + u * 8 + j] |
++                                        ((uint16_t)codes[row * LW + u * 8 + j + 1] << 8) : 0;
+           const float2 v = __half22float2(__half2(__nv_cvt_fp8x2_to_halfraw2(bits, __NV_E4M3)));
+           dst[wide(key, u) + j] = __float2bfloat16_rn(__fmul_rn(v.x, row_scale));
+           dst[wide(key, u) + j + 1] = __float2bfloat16_rn(__fmul_rn(v.y, row_scale));
+diff --git a/zig/kernels/cuda/glm_glue_attn.cuh b/zig/kernels/cuda/glm_glue_attn.cuh
+index 48433be8..c6d6b42f 100644
+--- a/zig/kernels/cuda/glm_glue_attn.cuh
++++ b/zig/kernels/cuda/glm_glue_attn.cuh
+@@ -43,6 +43,28 @@ extern "C" __global__ void __launch_bounds__(256)
+                                  po, pm, pl, rows, heads, w, scale, sparse, nullptr, 0, scales);
+ }
+ 
++// E4M3 page addresses enter the unchanged chunk arithmetic.
++extern "C" __global__ void __launch_bounds__(256)
++    tf_glm_chunks_16_fp8_paged(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales, const int* pos,
++                               const int* tok, const int* cnt, float* po, float* pm, float* pl,
++                               int64_t rows, int64_t heads, int64_t w, float scale, int sparse,
++                               const int* pt, int64_t pstep) {
++  glm_pdl::enter();
++  glm_attn::chunks_wide<16, true>(qa, reinterpret_cast<const __nv_bfloat16*>(lc), pos, tok, cnt,
++                                  po, pm, pl, rows, heads, w, scale, sparse, pt, pstep, scales);
++}
++
++// E4M3 page addresses enter the unchanged chunk arithmetic.
++extern "C" __global__ void __launch_bounds__(256)
++    tf_glm_chunks_32_fp8_paged(const __nv_bfloat16* qa, const unsigned char* lc, const float* scales, const int* pos,
++                               const int* tok, const int* cnt, float* po, float* pm, float* pl,
++                               int64_t rows, int64_t heads, int64_t w, float scale, int sparse,
++                               const int* pt, int64_t pstep) {
++  glm_pdl::enter();
++  glm_attn::chunks_wide<32, true>(qa, reinterpret_cast<const __nv_bfloat16*>(lc), pos, tok, cnt,
++                                  po, pm, pl, rows, heads, w, scale, sparse, pt, pstep, scales);
++}
++
+ // latent._merge, block (row, head), 128 threads: chunks merged in order, o / l by div.full; skips sparse count-0 rows.
+ extern "C" __global__ void __launch_bounds__(128)
+     tf_glm_merge(const float* po, const float* pm, const float* pl, __nv_bfloat16* out, const int* cnt, int64_t rows,
+diff --git a/zig/kernels/cuda/glm_glue_latent.cuh b/zig/kernels/cuda/glm_glue_latent.cuh
+index ba228f24..50bcad03 100644
+--- a/zig/kernels/cuda/glm_glue_latent.cuh
++++ b/zig/kernels/cuda/glm_glue_latent.cuh
+@@ -100,3 +100,16 @@ extern "C" __global__ void __launch_bounds__(512)
+   __shared__ float red[16];
+   tf_kv_fp8::quant_row<512, true>(__bfloat162float(lat[r * stride + d]), d, cache + at * 512, scales + at, red);
+ }
++
++// Codes and scales share a page; each logical row uses its table entry for both addresses.
++extern "C" __global__ void __launch_bounds__(512)
++    tf_glm_lat_write_fp8_paged(const __nv_bfloat16* lat, int64_t stride, unsigned char* cache, float* scales,
++                              const int* pos, const int* pt, int64_t ps) {
++  glm_pdl::enter();
++  const int64_t r = blockIdx.x, at = (int64_t)pos[0] + r;
++  const int64_t page = (int64_t)pt[at / 512] * ps, row = at % 512;
++  const int d = threadIdx.x;
++  float* scale = reinterpret_cast<float*>(reinterpret_cast<unsigned char*>(scales) + page) + row;
++  __shared__ float red[16];
++  tf_kv_fp8::quant_row<512, true>(__bfloat162float(lat[r * stride + d]), d, cache + page + row * 512, scale, red);
++}
+diff --git a/zig/src/core/contract/glm_kv_pending.zig b/zig/src/core/contract/glm_kv_pending.zig
+index 1868eb6a..bfe967f6 100644
+--- a/zig/src/core/contract/glm_kv_pending.zig
++++ b/zig/src/core/contract/glm_kv_pending.zig
+@@ -4,6 +4,9 @@ pub const records = [_]registry.CudaRecord{
+     .{ .launch = .{ .name = "glm_glue tf_glm_lat_write_fp8", .symbol = "tf_glm_lat_write_fp8", .image = "glm_glue", .threads = 512, .min_sm = 80 }, .usage = .{ .{ .regs = 26, .static = 64, .bound = 512 }, .{ .regs = 28, .static = 64, .bound = 512 }, .{ .regs = 28, .static = 64, .bound = 512 }, .{ .regs = 25, .static = 64, .bound = 512 }, .{ .regs = 25, .static = 64, .bound = 512 } }, .later_pending = true },
+     .{ .launch = .{ .name = "glm_glue tf_glm_chunks_16_fp8", .symbol = "tf_glm_chunks_16_fp8", .image = "glm_glue", .threads = 256, .dynamic = 83328, .opt_in = true, .min_sm = 80 }, .usage = .{ .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 } }, .later_pending = true },
+     .{ .launch = .{ .name = "glm_glue tf_glm_chunks_32_fp8", .symbol = "tf_glm_chunks_32_fp8", .image = "glm_glue", .threads = 256, .dynamic = 101120, .opt_in = true, .min_sm = 80 }, .usage = .{ .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 127, .static = 0, .bound = 256 }, .{ .regs = 130, .static = 0, .bound = 256 }, .{ .regs = 130, .static = 0, .bound = 256 } }, .later_pending = true },
++    .{ .launch = .{ .name = "glm_glue tf_glm_lat_write_fp8_paged", .symbol = "tf_glm_lat_write_fp8_paged", .image = "glm_glue", .threads = 512, .min_sm = 80 }, .usage = .{ .{ .regs = 30, .static = 64, .bound = 512 }, .{ .regs = 30, .static = 64, .bound = 512 }, .{ .regs = 30, .static = 64, .bound = 512 }, .{ .regs = 28, .static = 64, .bound = 512 }, .{ .regs = 28, .static = 64, .bound = 512 } }, .later_pending = true },
++    .{ .launch = .{ .name = "glm_glue tf_glm_chunks_16_fp8_paged", .symbol = "tf_glm_chunks_16_fp8_paged", .image = "glm_glue", .threads = 256, .dynamic = 83328, .opt_in = true, .min_sm = 80 }, .usage = .{ .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 }, .{ .regs = 64, .static = 0, .bound = 256 } }, .later_pending = true },
++    .{ .launch = .{ .name = "glm_glue tf_glm_chunks_32_fp8_paged", .symbol = "tf_glm_chunks_32_fp8_paged", .image = "glm_glue", .threads = 256, .dynamic = 101120, .opt_in = true, .min_sm = 80 }, .usage = .{ .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 128, .static = 0, .bound = 256 }, .{ .regs = 130, .static = 0, .bound = 256 }, .{ .regs = 130, .static = 0, .bound = 256 } }, .later_pending = true },
+ };
+ test "GLM FP8 KV: measured 13.0 launches fit their physical resource limits" {
+     const t = @import("std").testing;
+diff --git a/zig/src/families/glm/cuda_cache_shape.zig b/zig/src/families/glm/cuda_cache_shape.zig
+index d5fa92d3..0523f9dc 100644
+--- a/zig/src/families/glm/cuda_cache_shape.zig
++++ b/zig/src/families/glm/cuda_cache_shape.zig
+@@ -7,6 +7,7 @@ pub const page_rows = latent.chunk;
+ 
+ pub const Shape = struct {
+     caches: usize,
++    kv8: bool = false,
+     row: usize, // kv_lora + qk_rope: 512 on GLM-5.3-Flash
+     i_dim: usize,
+     pool: usize, // rows a pooled key sums: 4 on GLM-5.3-Flash
+@@ -34,7 +35,7 @@ pub const Shape = struct {
+ 
+     /// One cache's latent rows on a page, and their pooled keys.
+     pub fn latentBytes(s: Shape) usize {
+-        return page_rows * s.row * 2;
++        return page_rows * (if (s.kv8) s.row + @sizeOf(f32) else s.row * 2);
+     }
+ 
+     pub fn pkBytes(s: Shape) usize {
+diff --git a/zig/src/families/glm/cuda_dsa_block.zig b/zig/src/families/glm/cuda_dsa_block.zig
+index b85b328a..896afd54 100644
+--- a/zig/src/families/glm/cuda_dsa_block.zig
++++ b/zig/src/families/glm/cuda_dsa_block.zig
+@@ -293,10 +293,9 @@ fn denseAttention(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scrat
+ 
+ /// A cache's tables: latent rows `t`, and pooled keys `tk` (on their own device pages under TF_GLM_KV_HOST).
+ fn tables(l: Layer, c: Caches) !struct { latent.Table, latent.Table } {
+-    const rb = l.row() * 2;
+-    if (c.ps % rb != 0) return error.LatentShape; // pages whole latent rows apart (the token lists' unit)
+-    const t: latent.Table = .{ .pt = c.pt, .ps = c.ps, .page_rows = c.ps / rb };
+-    return .{ t, .{ .pt = c.pt, .ps = if (c.pks != 0) c.pks else c.ps, .page_rows = t.page_rows } };
++    if (c.ls == 0 and c.ps % (l.row() * 2) != 0) return error.LatentShape; // pages whole latent rows apart (the token lists' unit)
++    const t: latent.Table = .{ .pt = c.pt, .ps = c.ps, .page_rows = c.ps / (l.row() * 2), .logical = c.ls != 0 };
++    return .{ t, .{ .pt = c.pt, .ps = if (c.pks != 0) c.pks else c.ps, .page_rows = t.page_rows, .logical = t.logical } };
+ }
+ 
+ fn writeKeys(k: Kernels, stream: cuda.Stream, l: Layer, c: Caches, s: Scratch, rows: usize, pos: u64) !void {
+diff --git a/zig/src/families/glm/cuda_glue.zig b/zig/src/families/glm/cuda_glue.zig
+index e38d10d5..4a86e0fb 100644
+--- a/zig/src/families/glm/cuda_glue.zig
++++ b/zig/src/families/glm/cuda_glue.zig
+@@ -67,6 +67,7 @@ pub const Kernels = struct {
+     expand_v: cuda.Function,
+     lat_write: cuda.Function,
+     lat_write_fp8: cuda.Function,
++    lat_write_fp8_paged: cuda.Function,
+     index_write: cuda.Function,
+     pool_keys: cuda.Function,
+     select_rows: cuda.Function,
+@@ -85,6 +86,8 @@ pub const Kernels = struct {
+     chunks_32: cuda.Function,
+     chunks_16_fp8: cuda.Function,
+     chunks_32_fp8: cuda.Function,
++    chunks_16_fp8_paged: cuda.Function,
++    chunks_32_fp8_paged: cuda.Function,
+     merge: cuda.Function,
+     scores: cuda.Function,
+ 
+@@ -97,6 +100,8 @@ pub const Kernels = struct {
+         try k.chunks_32.allowDynamicShared(chunksSmem(32));
+         try k.chunks_16_fp8.allowDynamicShared(chunksSmem(16));
+         try k.chunks_32_fp8.allowDynamicShared(chunksSmem(32));
++        try k.chunks_16_fp8_paged.allowDynamicShared(chunksSmem(16));
++        try k.chunks_32_fp8_paged.allowDynamicShared(chunksSmem(32));
+         return k;
+     }
+ };
+diff --git a/zig/src/families/glm/cuda_kv8_test.zig b/zig/src/families/glm/cuda_kv8_test.zig
+index 8c17a326..3a58aae3 100644
+--- a/zig/src/families/glm/cuda_kv8_test.zig
++++ b/zig/src/families/glm/cuda_kv8_test.zig
+@@ -138,24 +138,223 @@ test "GLM FP8 KV: real launchers preserve BF16 ABI and pass FP8 scale pointers f
+     try t.expectEqual(@as(u64, 400), Launch.scales[0]);
+ }
+ 
+-test "GLM FP8 KV: an FP8 cache takes no page table, so its writes and reads refuse one before they launch" {
++const Rec = struct {
++    var n: usize = 0;
++    var arity: [128]u8 = @splat(0);
++    var ids: [16]usize = undefined;
++    var grid: [16][3]u32 = undefined;
++    var blocks: [16]u32 = undefined;
++    var shared: [16]u32 = undefined;
++    var args: [16][16]u64 = undefined;
++    fn run(f: cuda.abi.Function, gx: c_uint, gy: c_uint, gz: c_uint, bx: c_uint, _: c_uint, _: c_uint, sh: c_uint, _: cuda.abi.Stream, a: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) c_int {
++        const k = @intFromPtr(f);
++        ids[n] = k;
++        grid[n] = .{ gx, gy, gz };
++        blocks[n] = bx;
++        shared[n] = sh;
++        for (0..arity[k]) |i| args[n][i] = std.mem.readInt(u64, @as(*const [8]u8, @ptrCast(a.?[i].?)), .little);
++        n += 1;
++        return 0;
++    }
++    fn word(launch: usize, i: usize) u32 {
++        return @truncate(args[launch][i]);
++    }
++};
++fn recording(d: *cuda.Driver, ks: anytype) void {
++    d.api.cuLaunchKernel = Rec.run;
++    d.api.cuLaunchKernelEx = @import("cuda_pdl.zig").forwardEx(Rec.run);
++    d.func_name = null;
++    d.api.cuModuleGetFunction = Ops.function;
++    inline for (@typeInfo(@TypeOf(ks.*)).@"struct".field_names, 0..) |name, i| @field(ks, name) = .{ .d = d, .handle = @ptrFromInt(16 + i) };
++    Rec.n = 0;
++    Rec.arity = @splat(0);
++}
++fn kid(f: cuda.Function) usize {
++    return @intFromPtr(f.handle);
++}
++
++test "GLM FP8 KV: on pages an FP8 cache's write takes lat_write_fp8_paged, the window's arguments then the table" {
+     const glue = @import("cuda_glue.zig");
+     const latent = @import("cuda_latent.zig");
+     var d: cuda.Driver = undefined;
+-    d.api.cuLaunchKernel = Launch.run;
+-    d.api.cuLaunchKernelEx = @import("cuda_pdl.zig").forwardEx(Launch.run);
+-    d.func_name = null;
+     var ks: glue.Kernels = undefined;
+-    inline for (@typeInfo(glue.Kernels).@"struct".field_names) |name| @field(ks, name) = .{ .d = &d, .handle = @ptrFromInt(10) };
++    recording(&d, &ks);
++    Rec.arity[kid(ks.lat_write_fp8)] = 5;
++    Rec.arity[kid(ks.lat_write_fp8_paged)] = 7;
+     const set: glue.Set = .{ .glue = &ks };
+     const stream: cuda.Stream = .{ .d = &d, .handle = null };
+-    const paged: latent.Table = .{ .pt = 900, .ps = 6_684_672, .page_rows = 6_528 };
++    // 11 DSA parts of 296,960 bytes a page; this cache's codes in page 0, its scales 262,144 bytes on
++    const paged: latent.Table = .{ .pt = 900, .ps = 11 * 296_960, .page_rows = 11 * 296_960 / 1024, .logical = true };
++    try latent.latentWriteFormat(set, stream, 100, 576, 200, 200 + 262_144, paged, 300, 7, 512);
++    try latent.latentWriteFormat(set, stream, 100, 576, 200, 200 + 262_144, .{}, 300, 7, 512);
++    try t.expectEqual(@as(usize, 2), Rec.n);
++    try t.expectEqualSlices(usize, &.{ kid(ks.lat_write_fp8_paged), kid(ks.lat_write_fp8) }, Rec.ids[0..2]);
++    try t.expectEqualSlices(u64, &.{ 100, 576, 200, 200 + 262_144, 300, 900, 11 * 296_960 }, Rec.args[0][0..7]);
++    try t.expectEqualSlices(u64, &.{ 100, 576, 200, 200 + 262_144, 300 }, Rec.args[1][0..5]);
++    for (0..2) |i| {
++        try t.expectEqual([3]u32{ 7, 1, 1 }, Rec.grid[i]);
++        try t.expectEqual(@as(u32, 512), Rec.blocks[i]);
++        try t.expectEqual(@as(u32, 0), Rec.shared[i]);
++    }
++    try t.expectError(error.LatentShape, latent.latentWriteFormat(set, stream, 100, 576, 200, 400, paged, 300, 7, 256));
++    try t.expectEqual(@as(usize, 2), Rec.n);
++}
++
++test "GLM FP8 KV: on pages an FP8 cache's dense and sparse chunks take the _paged kernels, the window's arguments then the table" {
++    const glue = @import("cuda_glue.zig");
++    const latent = @import("cuda_latent.zig");
++    var d: cuda.Driver = undefined;
++    var ks: glue.Kernels = undefined;
++    recording(&d, &ks);
++    Rec.arity[kid(ks.chunks_16)] = 15;
++    Rec.arity[kid(ks.chunks_32)] = 15;
++    Rec.arity[kid(ks.chunks_16_fp8)] = 14;
++    Rec.arity[kid(ks.chunks_32_fp8)] = 14;
++    Rec.arity[kid(ks.chunks_16_fp8_paged)] = 16;
++    Rec.arity[kid(ks.chunks_32_fp8_paged)] = 16;
++    Rec.arity[kid(ks.merge)] = 9;
++    const set: glue.Set = .{ .glue = &ks };
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++    const ps: u64 = 11 * 296_960;
++    const paged: latent.Table = .{ .pt = 900, .ps = ps, .page_rows = ps / 1024, .logical = true };
+     const p: latent.Partials = .{ .po = 1000, .pm = 2000, .pl = 3000 };
+-    Launch.n = 0;
+-    try t.expectError(error.Fp8OnPages, latent.latentWriteFormat(set, stream, 100, 512, 200, 400, paged, 300, 3, 512));
+-    try t.expectError(error.Fp8OnPages, latent.attentionFormat(set, stream, 100, 200, 400, paged, 300, p, 500, 600, 3, 32, 512, 1, 0.125, 16));
+-    try t.expectError(error.Fp8OnPages, latent.sparseAttentionFormat(set, stream, 100, 200, 400, paged, 500, 600, 2051, p, 700, 3, 32, 512, 0.125));
+-    try t.expectEqual(@as(usize, 0), Launch.n);
++    const scale: f32 = 0.0625;
++    // dense: rows 3 at hb 16 (2 head blocks of 32 heads), rows 64 at hb 32; 5 chunks
++    for ([_]usize{ 16, 32 }) |hb| {
++        const rows: usize = if (hb == 16) 3 else 64;
++        Rec.n = 0;
++        try latent.attentionFormat(set, stream, 100, 200, 200 + 262_144, paged, 300, p, 500, 600, rows, 32, 512, 5, scale, hb);
++        try t.expectEqual(@as(usize, 2), Rec.n);
++        try t.expectEqual(kid(if (hb == 16) ks.chunks_16_fp8_paged else ks.chunks_32_fp8_paged), Rec.ids[0]);
++        try t.expectEqualSlices(u64, &.{ 100, 200, 200 + 262_144, 300, 0, 0, 1000, 2000, 3000, rows, 32, 0 }, Rec.args[0][0..12]);
++        try t.expectEqual(@as(u32, @bitCast(scale)), Rec.word(0, 12));
++        try t.expectEqual(@as(u32, 0), Rec.word(0, 13));
++        try t.expectEqualSlices(u64, &.{ 900, ps }, Rec.args[0][14..16]);
++        try t.expectEqual([3]u32{ @intCast(rows), @intCast(32 / hb), 5 }, Rec.grid[0]);
++        try t.expectEqual(@as(u32, 256), Rec.blocks[0]);
++        try t.expectEqual(if (hb == 16) glue.chunksSmem(16) else glue.chunksSmem(32), Rec.shared[0]);
++        try t.expectEqual(kid(ks.merge), Rec.ids[1]);
++    }
++    // sparse: logical lists of 2,051 tokens (5 chunks), rows 3 (hb 16) and 64 (hb 32)
++    for ([_]usize{ 3, 64 }) |rows| {
++        Rec.n = 0;
++        try latent.sparseAttentionFormat(set, stream, 100, 200, 200 + 262_144, paged, 500, 600, 2051, p, 700, rows, 32, 512, scale);
++        try t.expectEqual(@as(usize, 2), Rec.n);
++        try t.expectEqual(kid(if (rows < 64) ks.chunks_16_fp8_paged else ks.chunks_32_fp8_paged), Rec.ids[0]);
++        try t.expectEqualSlices(u64, &.{ 100, 200, 200 + 262_144, 0, 500, 600, 1000, 2000, 3000, rows, 32, 2051 }, Rec.args[0][0..12]);
++        try t.expectEqual(@as(u32, 1), Rec.word(0, 13));
++        try t.expectEqualSlices(u64, &.{ 900, ps }, Rec.args[0][14..16]);
++        try t.expectEqual([3]u32{ @intCast(rows), if (rows < 64) 2 else 1, 5 }, Rec.grid[0]);
++        try t.expectEqual(kid(ks.merge), Rec.ids[1]);
++        try t.expectEqual(@as(u64, 600), Rec.args[1][4]);
++    }
++    // the window's FP8 kernels keep their 14 arguments, BF16 its table, on pages or not
++    Rec.n = 0;
++    try latent.attentionFormat(set, stream, 100, 200, 400, .{}, 300, p, 500, 600, 3, 32, 512, 1, scale, 16);
++    try latent.sparseAttentionFormat(set, stream, 100, 200, 400, .{}, 500, 600, 2051, p, 700, 64, 32, 512, scale);
++    try latent.attentionFormat(set, stream, 100, 200, 0, .{ .pt = 900, .ps = 6_684_672, .page_rows = 6_528 }, 300, p, 500, 600, 3, 32, 512, 1, scale, 32);
++    try latent.sparseAttentionFormat(set, stream, 100, 200, 0, .{ .pt = 900, .ps = 6_684_672, .page_rows = 6_528 }, 500, 600, 2051, p, 700, 3, 32, 512, scale);
++    try t.expectEqual(@as(usize, 8), Rec.n);
++    try t.expectEqualSlices(usize, &.{ kid(ks.chunks_16_fp8), kid(ks.chunks_32_fp8), kid(ks.chunks_32), kid(ks.chunks_16) }, &.{ Rec.ids[0], Rec.ids[2], Rec.ids[4], Rec.ids[6] });
++    try t.expectEqualSlices(u64, &.{ 100, 200, 400, 300 }, Rec.args[0][0..4]);
++    try t.expectEqual(@as(u32, 0), Rec.word(0, 13));
++    try t.expectEqual(@as(u32, 1), Rec.word(2, 13));
++    try t.expectEqualSlices(u64, &.{ 900, 6_684_672 }, Rec.args[4][13..15]);
++    try t.expectEqualSlices(u64, &.{ 900, 6_684_672 }, Rec.args[6][13..15]);
++}
++
++test "GLM FP8 KV: a paged sparse list in the other cache's units refuses before any launch" {
++    const glue = @import("cuda_glue.zig");
++    const latent = @import("cuda_latent.zig");
++    var d: cuda.Driver = undefined;
++    var ks: glue.Kernels = undefined;
++    recording(&d, &ks);
++    const set: glue.Set = .{ .glue = &ks };
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++    const p: latent.Partials = .{ .po = 1000, .pm = 2000, .pl = 3000 };
++    // E4M3 on pages reads positions: a list of BF16 rows (logical false) would be read as positions
++    try t.expectError(error.TokenUnits, latent.sparseAttentionFormat(set, stream, 100, 200, 400, .{ .pt = 900, .ps = 3_266_560, .page_rows = 3_190 }, 500, 600, 2051, p, 700, 3, 32, 512, 0.125));
++    // BF16 on pages reads rows
++    try t.expectError(error.TokenUnits, latent.sparseAttentionFormat(set, stream, 100, 200, 0, .{ .pt = 900, .ps = 6_684_672, .page_rows = 6_528, .logical = true }, 500, 600, 2051, p, 700, 3, 32, 512, 0.125));
++    try t.expectEqual(@as(usize, 0), Rec.n);
++    // dense chunks read no list, and a window takes no table: neither refuses
++    try latent.attentionFormat(set, stream, 100, 200, 400, .{ .pt = 900, .ps = 3_266_560, .page_rows = 3_190 }, 300, p, 500, 600, 3, 32, 512, 1, 0.125, 16);
++    try latent.sparseAttentionFormat(set, stream, 100, 200, 400, .{ .logical = true }, 500, 600, 2051, p, 700, 3, 32, 512, 0.125);
++    try t.expectEqual(@as(usize, 4), Rec.n);
++    try t.expectEqual(kid(ks.chunks_16_fp8_paged), Rec.ids[0]);
++    try t.expectEqual(kid(ks.chunks_16_fp8), Rec.ids[2]);
++}
++
++test "GLM FP8 KV: a logical table keeps the assembled token lists positions, while the pooled keys still read the pages" {
++    const glue = @import("cuda_glue.zig");
++    const latent = @import("cuda_latent.zig");
++    const sparse = @import("cuda_sparse.zig");
++    var d: cuda.Driver = undefined;
++    var ks: glue.Kernels = undefined;
++    recording(&d, &ks);
++    Rec.arity[kid(ks.scores)] = 14;
++    Rec.arity[15] = 7; // tf_glm_dsa_tokens (Ops)
++    const set: glue.Set = .{ .glue = &ks };
++    const ops: cuda.Module = .{ .d = &d, .handle = null };
++    const stream: cuda.Stream = .{ .d = &d, .handle = null };
++    const s: sparse.Scratch = .{ .scores = 5000, .ls = 5100, .li = 5200, .pools = 5300, .at = 5400 };
++    for ([_]bool{ true, false }) |logical| {
++        Rec.n = 0;
++        const tab: latent.Table = .{ .pt = 900, .ps = 3_266_560, .page_rows = 3_190, .logical = logical };
++        try sparse.selectTokens(set, ops, stream, 100, 200, 576, 1000, tab, 300, 5000, 3, 32, 128, .{}, 2048, s, 6000, 7000);
++        try t.expectEqual(@as(usize, 3), Rec.n);
++        try t.expectEqual(kid(ks.scores), Rec.ids[0]);
++        try t.expectEqualSlices(u64, &.{ 900, 3_266_560 }, Rec.args[0][12..14]);
++        try t.expectEqual(@as(usize, 15), Rec.ids[2]);
++        try t.expectEqualSlices(u64, &.{ 5300, 300 }, Rec.args[2][0..2]);
++        try t.expectEqual(@as(u32, sparse.topk_pools), Rec.word(2, 2));
++        try t.expectEqualSlices(u64, &.{ 6000, 7000, if (logical) 0 else 900, 3_190 }, Rec.args[2][3..7]);
++    }
++}
++
++test "GLM FP8 KV: the glue resolves the paged symbols and opts their chunks into the window's shared memory" {
++    const glue = @import("cuda_glue.zig");
++    const Res = struct {
++        // room for every glue kernel and opt-in (the integrated stack: 66 kernels, 17 opt-ins)
++        var names: [128][]const u8 = undefined;
++        var n: usize = 0;
++        var set_on: [32]usize = undefined;
++        var set_bytes: [32]c_int = undefined;
++        var sets: usize = 0;
++        fn function(out: *cuda.abi.Function, _: cuda.abi.Module, name: [*:0]const u8) callconv(.c) c_int {
++            names[n] = std.mem.span(name);
++            n += 1;
++            out.* = @ptrFromInt(16 + n - 1);
++            return 0;
++        }
++        fn attr(f: cuda.abi.Function, _: cuda.abi.FunctionAttribute, v: c_int) callconv(.c) c_int {
++            set_on[sets] = @intFromPtr(f);
++            set_bytes[sets] = v;
++            sets += 1;
++            return 0;
++        }
++        fn handleOf(name: []const u8) ?usize {
++            for (names[0..n], 0..) |x, i| if (std.mem.eql(u8, x, name)) return 16 + i;
++            return null;
++        }
++        fn bytesOn(h: usize) ?c_int {
++            for (set_on[0..sets], set_bytes[0..sets]) |x, b| if (x == h) return b;
++            return null;
++        }
++    };
++    var d: cuda.Driver = undefined;
++    d.api.cuModuleGetFunction = Res.function;
++    d.api.cuFuncSetAttribute = Res.attr;
++    const ks = try glue.Kernels.load(.{ .d = &d, .handle = null });
++    inline for (.{ .{ "tf_glm_lat_write_fp8_paged", 0 }, .{ "tf_glm_chunks_16_fp8_paged", glue.chunksSmem(16) }, .{ "tf_glm_chunks_32_fp8_paged", glue.chunksSmem(32) } }) |e| {
++        const h = Res.handleOf(e[0]) orelse return error.SymbolNotResolved;
++        if (e[1] == 0) try t.expect(Res.bytesOn(h) == null) else try t.expectEqual(@as(?c_int, @intCast(e[1])), Res.bytesOn(h));
++    }
++    try t.expectEqual(Res.handleOf("tf_glm_lat_write_fp8_paged").?, kid(ks.lat_write_fp8_paged));
++    try t.expectEqual(Res.handleOf("tf_glm_chunks_16_fp8_paged").?, kid(ks.chunks_16_fp8_paged));
++    try t.expectEqual(Res.handleOf("tf_glm_chunks_32_fp8_paged").?, kid(ks.chunks_32_fp8_paged));
++    try t.expectEqual(Res.bytesOn(kid(ks.chunks_16_fp8)), Res.bytesOn(kid(ks.chunks_16_fp8_paged)));
++    try t.expectEqual(Res.bytesOn(kid(ks.chunks_32_fp8)), Res.bytesOn(kid(ks.chunks_32_fp8_paged)));
+ }
+ 
+ const Ops = struct {
+@@ -365,3 +564,42 @@ test "GLM shared window: its KDA projection rows have their own room, even when
+     defer window.deinit();
+     try t.expect(window.kda.ka - window.kproj < rows * row_bytes); // a lone window's rows stay in the state
+ }
++
++test "GLM FP8 KV: paged snapshots copy codes and scales through shuffled pages and skip shared prefixes" {
++    const layout = @import("cuda_snapshot_layout.zig");
++    var d = Fake.driver();
++    var layers: [1]weights.Layer = undefined;
++    layers[0].mixer = .{ .mla = undefined };
++    var w: weights.Weights = undefined;
++    w.config = .{};
++    w.share = try shard.Share.of(&w.config, 0, 2);
++    w.layers = &layers;
++    const page = state.pageBytesFormat(&w, true);
++    var st = try state.State.initPagedFormat(t.allocator, &d, &w, 1024, .{ .kv = 0x80000000, .pages = 2, .page_bytes = page }, true);
++    defer st.deinit();
++    st.capacity = 1024;
++    st.pages = &.{ 3, 1 };
++    const x = st.caches[0];
++    try t.expectEqual(x.lc + 512 * 512, x.ls);
++    try t.expectEqual(x.ls + 512 * 4, x.pk);
++    const full = try layout.Plan.withHalf(&st, &w.config, 600, null, 0, null);
++    var found = false;
++    for (full.parts[0..full.count]) |part| if (part.live == x.ls) {
++        found = true;
++        try t.expectEqual(@as(usize, 600 * 4), part.len);
++        try t.expectEqual(@as(usize, 512 * 4), part.span);
++        try t.expectEqual(page, part.page);
++        const second = full.piece(part, 512 * 4);
++        try t.expectEqual(x.ls + page, second.live);
++    };
++    try t.expect(found);
++    const shared = try layout.Plan.withHalf(&st, &w.config, 600, null, 1, null);
++    found = false;
++    for (shared.parts[0..shared.count]) |part| if (part.live == x.ls) {
++        found = true;
++        try t.expectEqual(@as(usize, 88 * 4), part.len);
++        try t.expectEqual(@as(usize, 512 * 4), part.from);
++        try t.expectEqual(x.ls + page, shared.piece(part, 0).live);
++    };
++    try t.expect(found);
++}
+diff --git a/zig/src/families/glm/cuda_latent.zig b/zig/src/families/glm/cuda_latent.zig
+index c79cc58f..996a1157 100644
+--- a/zig/src/families/glm/cuda_latent.zig
++++ b/zig/src/families/glm/cuda_latent.zig
+@@ -92,16 +92,20 @@ pub fn cacheBytes(capacity: usize, lw: usize, kv8: bool) !usize {
+ }
+ 
+ /// On pages: the stream's table (i32 page ids) and the step from page to page in bytes and latent rows; 0: in order.
+-pub const Table = struct { pt: u64 = 0, ps: u64 = 0, page_rows: u64 = 0 };
++pub const Table = struct { pt: u64 = 0, ps: u64 = 0, page_rows: u64 = 0, logical: bool = false };
+ 
+-/// BF16 rows through `t`, or E4M3 rows and their scales (scales nonzero), which take no pages.
++/// BF16 rows through t, or E4M3 codes and scales, contiguous or in the same page through t.
+ pub fn latentWriteFormat(set: glue.Set, stream: cuda.Stream, lat: u64, lat_stride: usize, cache: u64, scales: u64, t: Table, pos: u64, rows: usize, lw: usize) !void {
+     if (scales == 0) return latentWrite(set, stream, lat, lat_stride, cache, t, pos, rows, lw);
+     if (lw != 512) return error.LatentShape;
+-    if (t.pt != 0) return error.Fp8OnPages;
+     var a: cuda.Args = .{};
+     inline for (.{ lat, @as(i64, @intCast(lat_stride)), cache, scales, pos }) |v| a.add(v);
+-    try cuda_pdl.launch(set.glue.lat_write_fp8, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 512 } }, stream, &a);
++    if (t.pt != 0) {
++        a.add(t.pt);
++        a.add(@as(i64, @intCast(t.ps)));
++    }
++    const f = if (t.pt != 0) set.glue.lat_write_fp8_paged else set.glue.lat_write_fp8;
++    try cuda_pdl.launch(f, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 512 } }, stream, &a);
+ }
+ 
+ /// latent.latent_write: rows of `lat` (stride `lat_stride`) into slots pos .. pos + rows - 1 (pos an i32 on device).
+@@ -127,16 +131,18 @@ pub fn attentionFormat(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64,
+ /// latent._dense_chunks (keys through pos + r) and _sparse_chunks (row r's `counts` of `tokens`); `lw` 512 or 576.
+ fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64, t: Table, pos: u64, tokens: u64, counts: u64, p: Partials, rows: usize, heads: usize, lw: usize, nch: usize, w: usize, scale: f32, hb: usize, sparse: bool) !void {
+     const rope_cols = try ropeOf(lw);
+-    if (scales != 0 and t.pt != 0) return error.Fp8OnPages;
+     if (rope_cols != 0) {
+         if (scales != 0) return error.LatentShape; // the E4M3 cache holds the latent alone
+         if (hb != heads_tile) return error.HeadBlock;
+         const on: cuda.mla.On = .{ .pt = t.pt, .ps = t.ps, .tokens = tokens, .counts = counts, .w = w, .sparse = sparse };
+         return (try roped(set)).chunksOn(stream, qa, cache, pos, on, .{ .po = p.po, .pm = p.pm, .pl = p.pl }, rows, heads, nch, scale);
+     }
++    const kv8 = scales != 0;
++    const paged8 = kv8 and t.pt != 0;
++    if (sparse and t.pt != 0 and t.logical != paged8) return error.TokenUnits;
+     const f = switch (hb) {
+-        heads_tile => if (scales == 0) set.glue.chunks_16 else set.glue.chunks_16_fp8,
+-        heads_tile_wide => if (scales == 0) set.glue.chunks_32 else set.glue.chunks_32_fp8,
++        heads_tile => if (!kv8) set.glue.chunks_16 else if (paged8) set.glue.chunks_16_fp8_paged else set.glue.chunks_16_fp8,
++        heads_tile_wide => if (!kv8) set.glue.chunks_32 else if (paged8) set.glue.chunks_32_fp8_paged else set.glue.chunks_32_fp8,
+         else => return error.HeadBlock,
+     };
+     var a: cuda.Args = .{};
+@@ -144,7 +150,7 @@ fn chunks(set: glue.Set, stream: cuda.Stream, qa: u64, cache: u64, scales: u64,
+     a.add(cache);
+     if (scales != 0) a.add(scales);
+     inline for (.{ pos, tokens, counts, p.po, p.pm, p.pl, @as(i64, @intCast(rows)), @as(i64, @intCast(heads)), @as(i64, @intCast(w)), scale, @as(c_int, @intFromBool(sparse)) }) |v| a.add(v);
+-    if (scales == 0) {
++    if (!kv8 or paged8) {
+         a.add(t.pt);
+         a.add(@as(i64, @intCast(t.ps)));
+     }
+diff --git a/zig/src/families/glm/cuda_native.zig b/zig/src/families/glm/cuda_native.zig
+index 975b4525..29753394 100644
+--- a/zig/src/families/glm/cuda_native.zig
++++ b/zig/src/families/glm/cuda_native.zig
+@@ -198,7 +198,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+         std.log.err("TF_KV_SHARE={d} asks more kept states than the {d} it keeps: set {d} or fewer", .{ share_snaps, kv.most_snaps, kv.most_snaps });
+         return error.GlmShareTooMany;
+     }
+-    return startup.open(io, p, startup.pagesText(), set, cuda.tp_watch, StartArgs{ .gpa = gpa, .io = io, .ctx = ctx, .dir = dir, .o = o, .p = p, .roce_bytes = roce_bytes, .share = share_snaps }, openRank, startup.log);
++    return startup.open(io, p, startup.pagesText(), set, @import("cuda_kv_host.zig").onHost(), cuda.tp_watch, StartArgs{ .gpa = gpa, .io = io, .ctx = ctx, .dir = dir, .o = o, .p = p, .roce_bytes = roce_bytes, .share = share_snaps }, openRank, startup.log);
+ }
+ 
+ const StartArgs = struct {
+@@ -226,7 +226,6 @@ fn openRank(a: StartArgs, set: ranks.Settings) !Loaded {
+     defer load_cache.deinit();
+     // TF_KV_SHARE keeps prompts as the pool's pages: refused before the weights load, every rank told (startup)
+     if (a.share > 0 and !set.pages) return error.GlmShareNeedsPages;
+-    if (@import("cuda_kv_host.zig").onHost() and !set.pages) return error.GlmKvHostNeedsPages;
+     cuda.memory_receipt.emit(@intCast(p.rank), .load_begin, true); // the four phases tools/memory_receipts.py reads
+     const own = try gpa.create(Owned);
+     errdefer gpa.destroy(own);
+@@ -502,7 +501,6 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+         error.RendezvousDisagree => "NCCL_COMM_ID differs from --master:--master-port: give one of them, or equal values",
+         error.MasterTooLong => "--master: too long for NCCL's root address (host:port in 320 bytes); give rank 0's address",
+         error.RankMismatch => "the ranks' settings differ (each rank's log names the one): start them alike",
+-        error.Fp8OnPages => "--kv-cache fp8 keeps a window per stream: unset TF_KV_PAGES, or set it to auto or off",
+         error.BadKvShare => "TF_KV_SHARE: give how many states the prompt store over the KV pages keeps, or 0 or unset for off",
+         error.GlmKvShareMoved => "TF_GLM_KV_SHARE is now TF_KV_SHARE, the prompt store every family on the KV pool shares: set that instead",
+         error.GlmRequestStartsWithSharedKv => "TF_GLM_REQUEST_STARTS=1 cannot be used with TF_KV_SHARE above 0: unset request starts or disable shared KV",
+@@ -512,6 +510,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
+         error.BadCopyPolicy => "TF_GLM_COPIES: expected 0 or 1 for verified root/context copies",
+         error.InvalidEnvironment => "a TF_GLM_* setting is malformed: the error line before this one names it, its value and the accepted form",
+         error.GlmKvHostNeedsPages => "TF_GLM_KV_HOST keeps the KV pool's pages in host memory: set TF_KV_PAGES=on (and --kv-cache bf16) as well",
++        error.GlmFp8HostKvUnsupported => "TF_GLM_KV_HOST currently supports BF16 KV pages only: unset TF_GLM_KV_HOST or serve with --kv-cache bf16 and TF_KV_PAGES=on",
+         error.TooManyRanks => std.fmt.comptimePrint("GLM-5.3-Flash on CUDA runs on at most {d} ranks: launch with --tp {d} or fewer", .{ ranks.max_world, ranks.max_world }),
+         error.NotModelOpt, error.UnsupportedQuant => "GLM-5.3-Flash on CUDA reads ModelOpt NVFP4, MIXED_PRECISION and EXL3 mcg checkpoints (the log names what config.json has)",
+         error.UnreadableExl3 => "an EXL3 routed expert is not an mcg trellis of 1 to 8 bits with its marker and fp16 scales (the log names the tensor)",
+@@ -551,16 +550,16 @@ test "TF_KV_PAGES: auto pages from two ranks, off and 0 give windows, all and ot
+     }
+ }
+ 
+-test "TF_KV_PAGES with --kv-cache fp8: auto and off keep windows at every rank count, on and all are refused by name" {
++test "TF_KV_PAGES with --kv-cache fp8: auto and off keep windows; explicit pages are accepted at every rank count" {
+     for ([_]usize{ 1, 2, 3, 16 }) |w| {
+         try std.testing.expect(!try paging(null, w, true));
+         try std.testing.expect(!try paging("auto", w, true));
+         try std.testing.expect(!try paging("off", w, true));
+         try std.testing.expect(!try paging("0", w, true));
+-        for ([_][]const u8{ "on", "1", "all" }) |v| try std.testing.expectError(error.Fp8OnPages, paging(v, w, true));
++        for ([_][]const u8{ "on", "1", "all" }) |v| try std.testing.expect(try paging(v, w, true));
+     }
+-    try std.testing.expect(explain(null, error.Fp8OnPages) != null);
+     try std.testing.expect(explain(null, error.GlmKvHostNeedsPages) != null);
++    try std.testing.expect(explain(null, error.GlmFp8HostKvUnsupported) != null);
+ }
+ 
+ test "the plan's window, the context and a verify window, takes the pages of a stream's table at that capacity" {
+diff --git a/zig/src/families/glm/cuda_pages.zig b/zig/src/families/glm/cuda_pages.zig
+index a3d1a4a9..3ef3f006 100644
+--- a/zig/src/families/glm/cuda_pages.zig
++++ b/zig/src/families/glm/cuda_pages.zig
+@@ -16,9 +16,10 @@ pub fn tableLen(capacity: usize) usize {
+ 
+ /// What a stream of engine `e` holds: its fixed part and table (and `extra`, its other buffers), 13,056 bytes a token.
+ pub fn layout(gpa: std.mem.Allocator, e: *const Engine, extra: u64) !kv.Layout {
++    if (e.settings.kv8 and kv_host.onHost()) return error.GlmFp8HostKvUnsupported;
+     const fixed = try state.State.pagedBytes(gpa, &e.w, e.capacity, tableLen(e.capacity));
+     // TF_GLM_KV_HOST: a page costs the device only its pooled keys (the pages themselves are in host memory)
+-    const page = if (kv_host.onHost()) state.pkPageBytes(&e.w) else state.pageBytes(&e.w);
++    const page = if (kv_host.onHost()) state.pkPageBytes(&e.w) else state.pageBytesFormat(&e.w, e.settings.kv8);
+     return .{ .fixed_bytes = fixed + extra, .token_bytes = page / state.page_rows, .page_tokens = state.page_rows, .snap_bytes = 0 };
+ }
+ 
+@@ -38,7 +39,7 @@ pub fn ownSequence(e: *Engine) !void {
+     if (e.seqs.items[0] != null) return error.SlotTaken;
+     const q = try e.gpa.create(types.Seq);
+     errdefer e.gpa.destroy(q);
+-    q.* = .{ .st = try fw.State.initPaged(e.gpa, e.d, &e.w, e.capacity, on(e, 0, state.pageBytes(&e.w))) };
++    q.* = .{ .st = try fw.State.initPagedFormat(e.gpa, e.d, &e.w, e.capacity, on(e, 0, state.pageBytesFormat(&e.w, e.settings.kv8)), e.settings.kv8) };
+     e.seqs.items[0] = q;
+     e.cur = q;
+     e.slot = 0;
+@@ -72,7 +73,7 @@ pub const Pages = struct {
+         if (own == null or own.?.st.table == 0) return error.OwnNotPaged; // slot 0 holds a window, or none was made
+         const p = try gpa.create(Pages);
+         errdefer gpa.destroy(p);
+-        const page = if (kv_host.onHost()) state.pageBytes(&e.w) else l.pageBytes();
++        const page = if (kv_host.onHost()) state.pageBytesFormat(&e.w, e.settings.kv8) else l.pageBytes();
+         p.* = .{ .gpa = gpa, .e = e, .layout = l, .page = page, .pool = try kv.Pool.init(gpa, pages, page), .arena = null, .leases = &.{}, .used = &.{}, .leader = leader, .poison = poisoned() };
+         errdefer p.pool.deinit();
+         const host = kv_host.onHost() and pages > 0;
+@@ -117,7 +118,7 @@ pub const Pages = struct {
+             if (q.* != null) return error.SlotTaken; // attach comes before any stream
+             const s = try e.gpa.create(types.Seq);
+             errdefer e.gpa.destroy(s);
+-            s.* = .{ .st = try fw.State.initPaged(e.gpa, e.d, &e.w, e.capacity, at) };
++            s.* = .{ .st = try fw.State.initPagedFormat(e.gpa, e.d, &e.w, e.capacity, at, e.settings.kv8) };
+             q.* = s;
+             made += 1;
+         }
+diff --git a/zig/src/families/glm/cuda_pages_test.zig b/zig/src/families/glm/cuda_pages_test.zig
+index 243e8111..0f874c00 100644
+--- a/zig/src/families/glm/cuda_pages_test.zig
++++ b/zig/src/families/glm/cuda_pages_test.zig
+@@ -520,6 +520,16 @@ fn made(gpa: std.mem.Allocator) !void {
+     };
+ }
+ 
++test "GLM FP8 KV: paged layout charges the actual E4M3 codes and scales" {
++    var f: Fake = undefined;
++    try f.init(std.testing.allocator);
++    defer f.deinit(null);
++    f.e.settings.kv8 = true;
++    f.e.mtp = true;
++    const l = try pages_mod.layout(std.testing.allocator, &f.e, 0);
++    try expectEqual(@as(u64, 1160), l.token_bytes);
++}
++
+ test "every host allocation failure while making the pages leaves no device buffer behind" {
+     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+         fn run(gpa: std.mem.Allocator) !void {
+diff --git a/zig/src/families/glm/cuda_snapshot_layout.zig b/zig/src/families/glm/cuda_snapshot_layout.zig
+index 384b54df..94308138 100644
+--- a/zig/src/families/glm/cuda_snapshot_layout.zig
++++ b/zig/src/families/glm/cuda_snapshot_layout.zig
+@@ -90,8 +90,8 @@ pub const Plan = struct {
+         const latent = try std.math.mul(usize, at, s.row * @as(usize, if (x.ls == 0) 2 else 1));
+         const ring = if (x.pk_rows == 0) 0 else try std.math.mul(usize, @min(at, st.ring_rows), st.ring_row); // shared: none
+         const pooled = try std.math.mul(usize, @min(at / s.pool + 2, x.pk_rows), s.i_dim * 2);
+-        try p.addCache(st, x, x.lc, latent, s.latentBytes(), x.ps);
+-        if (x.ls != 0) try p.add(st, x.ls, try std.math.mul(usize, at, @sizeOf(f32)));
++        try p.addCache(st, x, x.lc, latent, page_rows * s.row * @as(usize, if (x.ls == 0) 2 else 1), x.ps);
++        if (x.ls != 0) try p.addCache(st, x, x.ls, try std.math.mul(usize, at, @sizeOf(f32)), page_rows * @sizeOf(f32), x.ps);
+         try p.add(st, st.rings[2 * j], ring);
+         try p.add(st, st.rings[2 * j + 1], ring);
+         try p.addCache(st, x, x.pk, pooled, s.pkBytes(), if (x.pks != 0) x.pks else x.ps);
+diff --git a/zig/src/families/glm/cuda_sparse.zig b/zig/src/families/glm/cuda_sparse.zig
+index 77ce903b..6d0f051f 100644
+--- a/zig/src/families/glm/cuda_sparse.zig
++++ b/zig/src/families/glm/cuda_sparse.zig
+@@ -211,7 +211,7 @@ pub fn selectTokensProfile(set: glue.Set, ops: cuda.Module, stream: cuda.Stream,
+     args.add(@as(c_int, @intCast(g.topk)));
+     args.add(tokens);
+     args.add(counts);
+-    args.add(t.pt);
++    args.add(if (t.logical) @as(u64, 0) else t.pt);
+     args.add(@as(i64, @intCast(t.page_rows)));
+     args.add(@as(c_int, @intCast(g.pool)));
+     try cuda_pdl.launch(assemble, .{ .grid = .{ .x = @intCast(rows) }, .block = .{ .x = 256 } }, stream, &args);
+diff --git a/zig/src/families/glm/cuda_start.zig b/zig/src/families/glm/cuda_start.zig
+index b339144e..71b2082a 100644
+--- a/zig/src/families/glm/cuda_start.zig
++++ b/zig/src/families/glm/cuda_start.zig
+@@ -2,17 +2,19 @@
+ const std = @import("std");
+ 
+ /// Every rank resolves its page mode within the same watched failure boundary as engine construction.
+-pub fn open(io: std.Io, p: anytype, text: ?[]const u8, initial: anytype, watch: anytype, args: anytype, comptime after: anytype, comptime report: anytype) @typeInfo(@TypeOf(after)).@"fn".return_type.? {
++pub fn open(io: std.Io, p: anytype, text: ?[]const u8, initial: anytype, kv_host: bool, watch: anytype, args: anytype, comptime after: anytype, comptime report: anytype) @typeInfo(@TypeOf(after)).@"fn".return_type.? {
+     if (p.world > 1) try watch.start(io, p.rank, p.world);
+-    return resolved(p, text, initial, args, after, report) catch |err| {
++    return resolved(p, text, initial, kv_host, args, after, report) catch |err| {
+         watch.fail(@errorName(err));
+         return err;
+     };
+ }
+ 
+-fn resolved(p: anytype, text: ?[]const u8, initial: anytype, args: anytype, comptime after: anytype, comptime report: anytype) @typeInfo(@TypeOf(after)).@"fn".return_type.? {
++fn resolved(p: anytype, text: ?[]const u8, initial: anytype, kv_host: bool, args: anytype, comptime after: anytype, comptime report: anytype) @typeInfo(@TypeOf(after)).@"fn".return_type.? {
+     var settings = initial;
+     settings.pages = try paging(text, p.world, settings.kv8);
++    if (kv_host and settings.kv8) return error.GlmFp8HostKvUnsupported;
++    if (kv_host and !settings.pages) return error.GlmKvHostNeedsPages;
+     report(args, Report{ .text = text, .rank = p.rank, .world = p.world, .kv8 = settings.kv8, .pages = settings.pages });
+     return after(args, settings);
+ }
+@@ -48,11 +50,10 @@ pub fn pagesText() ?[:0]const u8 {
+     return @import("core").profile.given(.TF_KV_PAGES);
+ }
+ 
+-/// TF_KV_PAGES keeps FP8 on whole windows; explicit pages with FP8 are refused on every rank.
++/// Auto keeps FP8 on whole windows; explicit pages hold E4M3 codes and FP32 scales in each page.
+ pub fn paging(text: ?[]const u8, world: usize, kv8: bool) !bool {
+     const v = text orelse "auto";
+     if (std.mem.eql(u8, v, "auto")) return world >= 2 and !kv8;
+     if (std.mem.eql(u8, v, "0") or std.mem.eql(u8, v, "off")) return false;
+-    if (kv8) return error.Fp8OnPages;
+     return true;
+ }
+diff --git a/zig/src/families/glm/cuda_start_test.zig b/zig/src/families/glm/cuda_start_test.zig
+index 3b7fff9f..20c1f41e 100644
+--- a/zig/src/families/glm/cuda_start_test.zig
++++ b/zig/src/families/glm/cuda_start_test.zig
+@@ -2,6 +2,12 @@
+ const std = @import("std");
+ const startup = @import("cuda_start.zig");
+ 
++test "GLM FP8 pages compatibility: explicit paging reaches construction at every rank count" {
++    for (1..5) |world| for ([_][]const u8{ "on", "1", "all" }) |mode| {
++        try std.testing.expect(try startup.paging(mode, world, true));
++    };
++}
++
+ fn recordReport(args: Args, selection: startup.Report) void {
+     const w = args.world;
+     const line = std.fmt.bufPrint(&w.report, "glm kv selection: {f}", .{selection}) catch @panic("unbounded startup report");
+@@ -58,7 +64,44 @@ fn construct(a: Args, settings: Settings) anyerror!void {
+ }
+ 
+ fn run(w: *World, rank: usize, world: usize, text: ?[]const u8, kv8: bool) !void {
+-    return startup.open(std.testing.io, Place{ .rank = rank, .world = world }, text, Settings{ .kv8 = kv8 }, Watch{ .world = w, .rank = rank }, Args{ .world = w, .rank = rank }, construct, recordReport);
++    return runWithHost(w, rank, world, text, kv8, false);
++}
++
++fn runWithHost(w: *World, rank: usize, world: usize, text: ?[]const u8, kv8: bool, kv_host: bool) !void {
++    return startup.open(std.testing.io, Place{ .rank = rank, .world = world }, text, Settings{ .kv8 = kv8 }, kv_host, Watch{ .world = w, .rank = rank }, Args{ .world = w, .rank = rank }, construct, recordReport);
++}
++
++test "GLM startup: FP8 host KV refuses before reporting or constructing at every page selection" {
++    const modes = [_]?[]const u8{ null, "auto", "off", "0", "on", "1", "all" };
++    for ([_]usize{ 1, 2, 3, 16 }) |world| for (modes) |mode| for (0..@min(world, 2)) |rank| {
++        var w: World = .{ .expected_world = world };
++        try std.testing.expectError(error.GlmFp8HostKvUnsupported, runWithHost(&w, rank, world, mode, true, true));
++        try std.testing.expect(!w.constructed[rank]);
++        try std.testing.expectEqual(@as(usize, 0), w.reports);
++        try std.testing.expectEqual(@as(usize, 1), w.notifications);
++    };
++}
++
++test "GLM startup: BF16 host KV requires pages and reaches construction when pages are selected" {
++    for ([_]usize{ 1, 2, 3, 16 }) |world| {
++        for ([_][]const u8{ "off", "0" }) |mode| {
++            var refused: World = .{ .expected_world = world };
++            try std.testing.expectError(error.GlmKvHostNeedsPages, runWithHost(&refused, 0, world, mode, false, true));
++            try std.testing.expect(!refused.constructed[0]);
++            try std.testing.expectEqual(@as(usize, 0), refused.reports);
++        }
++        for ([_][]const u8{ "on", "1", "all" }) |mode| {
++            var allowed: World = .{ .expected_world = world };
++            try runWithHost(&allowed, 0, world, mode, false, true);
++            try std.testing.expect(allowed.constructed[0]);
++            try std.testing.expect(allowed.settings[0].?.pages);
++        }
++    }
++    var single_auto: World = .{ .expected_world = 1 };
++    try std.testing.expectError(error.GlmKvHostNeedsPages, runWithHost(&single_auto, 0, 1, null, false, true));
++    var multi_auto: World = .{ .expected_world = 2 };
++    try runWithHost(&multi_auto, 0, 2, null, false, true);
++    try std.testing.expect(multi_auto.constructed[0]);
+ }
+ 
+ fn refusal(rank: usize) !void {
+@@ -67,28 +110,28 @@ fn refusal(rank: usize) !void {
+         const peer = 1 - rank;
+         try run(&w, peer, 2, "auto", true);
+         try std.testing.expect(w.waiting[peer]);
+-        try std.testing.expectError(error.Fp8OnPages, run(&w, rank, 2, mode, true));
+-        try std.testing.expectEqualStrings("Fp8OnPages", w.refused[peer] orelse "waiting for missing rank");
++        w.fail_engine = true;
++        try std.testing.expectError(error.InjectedEngineFailure, run(&w, rank, 2, mode, true));
++        try std.testing.expectEqualStrings("InjectedEngineFailure", w.refused[peer] orelse "waiting for missing rank");
+         try std.testing.expect(!w.waiting[peer]);
+         try std.testing.expect(w.connected[rank] and w.connected[peer]);
+-        try std.testing.expect(!w.constructed[rank]);
++        try std.testing.expect(w.constructed[rank]);
+         try std.testing.expectEqual(@as(usize, 2), w.starts);
+         try std.testing.expectEqual(@as(usize, 1), w.notifications);
+-        try std.testing.expectEqual(@as(usize, 1), w.reports);
++        try std.testing.expectEqual(@as(usize, 2), w.reports);
+     }
+ }
+ 
+-test "GLM startup: refusing rank zero promptly tells the waiting follower Fp8OnPages" {
++test "GLM startup: engine refusal at rank zero promptly tells the waiting follower its error" {
+     try refusal(0);
+ }
+ 
+-test "GLM startup: refusing follower promptly tells waiting rank zero Fp8OnPages" {
++test "GLM startup: engine refusal at a follower promptly tells waiting rank zero its error" {
+     try refusal(1);
+ }
+ 
+ test "GLM startup: valid modes reach construction with every other setting intact" {
+     for ([_]bool{ false, true }) |kv8| for ([_][]const u8{ "auto", "off", "0", "on", "all" }) |mode| {
+-        if (kv8 and (std.mem.eql(u8, mode, "on") or std.mem.eql(u8, mode, "all"))) continue;
+         var w: World = .{};
+         try run(&w, 0, 2, mode, kv8);
+         try std.testing.expect(w.connected[0]);
+@@ -126,34 +169,27 @@ test "GLM startup: failed liveness connection never resolves settings or constru
+ }
+ 
+ test "GLM startup: legacy paging matrix preserves settings and reports each rank before construction" {
+-    const Case = struct { raw: ?[]const u8, single: bool, multi: bool, fp8_refuses: bool, mode: []const u8 };
++    const Case = struct { raw: ?[]const u8, single: bool, multi: bool, fp8_pages: bool, mode: []const u8 };
+     const cases = [_]Case{
+-        .{ .raw = null, .single = false, .multi = true, .fp8_refuses = false, .mode = "auto" },
+-        .{ .raw = "auto", .single = false, .multi = true, .fp8_refuses = false, .mode = "auto" },
+-        .{ .raw = "off", .single = false, .multi = false, .fp8_refuses = false, .mode = "off" },
+-        .{ .raw = "0", .single = false, .multi = false, .fp8_refuses = false, .mode = "off" },
+-        .{ .raw = "on", .single = true, .multi = true, .fp8_refuses = true, .mode = "on" },
+-        .{ .raw = "1", .single = true, .multi = true, .fp8_refuses = true, .mode = "on" },
+-        .{ .raw = "all", .single = true, .multi = true, .fp8_refuses = true, .mode = "on" },
+-        .{ .raw = "", .single = true, .multi = true, .fp8_refuses = true, .mode = "on" },
+-        .{ .raw = "false", .single = true, .multi = true, .fp8_refuses = true, .mode = "on" },
+-        .{ .raw = "AUTO", .single = true, .multi = true, .fp8_refuses = true, .mode = "on" },
+-        .{ .raw = "00", .single = true, .multi = true, .fp8_refuses = true, .mode = "on" },
+-        .{ .raw = " 0 ", .single = true, .multi = true, .fp8_refuses = true, .mode = "on" },
+-        .{ .raw = "off\n\x1b[31m", .single = true, .multi = true, .fp8_refuses = true, .mode = "on" },
++        .{ .raw = null, .single = false, .multi = true, .fp8_pages = false, .mode = "auto" },
++        .{ .raw = "auto", .single = false, .multi = true, .fp8_pages = false, .mode = "auto" },
++        .{ .raw = "off", .single = false, .multi = false, .fp8_pages = false, .mode = "off" },
++        .{ .raw = "0", .single = false, .multi = false, .fp8_pages = false, .mode = "off" },
++        .{ .raw = "on", .single = true, .multi = true, .fp8_pages = true, .mode = "on" },
++        .{ .raw = "1", .single = true, .multi = true, .fp8_pages = true, .mode = "on" },
++        .{ .raw = "all", .single = true, .multi = true, .fp8_pages = true, .mode = "on" },
++        .{ .raw = "", .single = true, .multi = true, .fp8_pages = true, .mode = "on" },
++        .{ .raw = "false", .single = true, .multi = true, .fp8_pages = true, .mode = "on" },
++        .{ .raw = "AUTO", .single = true, .multi = true, .fp8_pages = true, .mode = "on" },
++        .{ .raw = "00", .single = true, .multi = true, .fp8_pages = true, .mode = "on" },
++        .{ .raw = " 0 ", .single = true, .multi = true, .fp8_pages = true, .mode = "on" },
++        .{ .raw = "off\n\x1b[31m", .single = true, .multi = true, .fp8_pages = true, .mode = "on" },
+     };
+     for (cases) |c| for (1..17) |world| for ([_]bool{ false, true }) |kv8| {
+         const last_rank = @min(world, 2);
+         for (0..last_rank) |rank| {
+             var w: World = .{ .expected_world = world };
+-            if (kv8 and c.fp8_refuses) {
+-                try std.testing.expectError(error.Fp8OnPages, run(&w, rank, world, c.raw, kv8));
+-                try std.testing.expect(!w.constructed[rank]);
+-                try std.testing.expectEqual(@as(usize, 0), w.reports);
+-                try std.testing.expectEqual(@as(usize, 1), w.notifications);
+-                continue;
+-            }
+-            const pages = !kv8 and (if (world == 1) c.single else c.multi);
++            const pages = if (kv8) c.fp8_pages else (if (world == 1) c.single else c.multi);
+             try run(&w, rank, world, c.raw, kv8);
+             try std.testing.expectEqualDeep(Settings{ .kv8 = kv8, .pages = pages }, w.settings[rank].?);
+             try std.testing.expectEqual(@as(usize, 1), w.reports);
+diff --git a/zig/src/families/glm/cuda_state.zig b/zig/src/families/glm/cuda_state.zig
+index ef3c24fe..65ab6f39 100644
+--- a/zig/src/families/glm/cuda_state.zig
++++ b/zig/src/families/glm/cuda_state.zig
+@@ -79,12 +79,20 @@ pub fn pkPageBytes(w: *const weights.Weights) u64 {
+ 
+ /// A page's bytes: every DSA layer's part, then the MTP layer's.
+ pub fn pageBytes(w: *const weights.Weights) u64 {
+-    return shapeOf(w).pageBytes();
++    return pageBytesFormat(w, false);
++}
++
++/// Page parts hold BF16 rows or E4M3 codes followed by their FP32 scales, then pooled keys.
++pub fn pageBytesFormat(w: *const weights.Weights, kv8: bool) u64 {
++    var s = shapeOf(w);
++    s.kv8 = kv8;
++    return s.pageBytes();
+ }
+ 
+ /// Cache `j`'s rows on pages: its part of page 0 at `p.kv`, the others through the table.
+ fn onPages(x: *dsa_block.Caches, s: Shape, p: Paged, table: u64, j: usize) void {
+     x.lc = p.kv + s.cacheAt(j);
++    x.ls = if (s.kv8) x.lc + page_rows * s.row else 0;
+     x.pk = if (!s.pooled(j)) 0 else if (p.pk != 0) p.pk + s.pooledBefore(j) * s.pkBytes() else x.lc + s.latentBytes();
+     x.pks = p.pk_page;
+     x.pt = table;
+@@ -430,6 +438,7 @@ pub const State = struct {
+     mtp_base: usize = 0,
+     prompt_hidden: u64, // first-draft row owned and charged by this sequence arena
+     table: u64 = 0, // on pages: its page table (i32, `pages` entries), else 0
++    kv8: bool = false,
+     pages: []const u32 = &.{}, // on pages: the page ids its table holds, in row order (none while no stream holds it)
+ 
+     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const weights.Weights, capacity: usize) !State {
+@@ -445,6 +454,11 @@ pub const State = struct {
+         return make(gpa, d, w, capacity, false, p);
+     }
+ 
++    /// A paged sequence with codes and scales when kv8 is selected.
++    pub fn initPagedFormat(gpa: std.mem.Allocator, d: *const cuda.Driver, w: *const weights.Weights, capacity: usize, p: Paged, kv8: bool) !State {
++        return make(gpa, d, w, capacity, kv8, p);
++    }
++
+     /// Bytes a sequence on pages allocates at any length (its fixed part, as `arena` rounds it), a table of `pages`.
+     pub fn pagedBytes(gpa: std.mem.Allocator, w: *const weights.Weights, capacity: usize, pages: usize) !usize {
+         const sizes = try stateSizes(gpa, w, capacity, false, pages);
+@@ -478,7 +492,7 @@ pub const State = struct {
+         const rings = try gpa.alloc(u64, 2 * (nd + 1));
+         for (0..nd + 1) |j| rings[2 * j ..][0..2].* = .{ p[9 + 4 * j], p[10 + 4 * j] };
+         const ring_rows = @min(capacity, shapeOf(w).keys);
+-        var st: State = .{ .pool = c.kpool, .ring_rows = ring_rows, .ring_row = c.i_dim * 2, .rings = rings, .arena = a, .gpa = gpa, .capacity = capacity, .pos_dev = p[0], .conv = p[1], .rec = p[2], .proj = p[3], .save_k = p[4], .save_v = p[5], .save_g = p[6], .save_b = p[7], .cur = cur, .heads = s.kda.len(), .mtp_caches = .{ .lc = p[8 + 4 * nd], .ls = if (kv8) p[8 + 4 * nd] + capacity * c.latentRow() else 0, .ik = p[9 + 4 * nd], .ig = p[10 + 4 * nd], .pk = p[11 + 4 * nd], .pk_rows = pk_rows }, .mtp_pos_dev = p[12 + 4 * nd], .prompt_hidden = p[13 + 4 * nd], .kda_layers = nk, .caches = caches, .conv_c = 3 * n, .rec_layer = s.kda.len() * kda.dk * kda.dv * 4, .proj_layer = window_rows * kw, .proj_row = kw };
++        var st: State = .{ .pool = c.kpool, .ring_rows = ring_rows, .ring_row = c.i_dim * 2, .rings = rings, .arena = a, .gpa = gpa, .capacity = capacity, .pos_dev = p[0], .conv = p[1], .rec = p[2], .proj = p[3], .save_k = p[4], .save_v = p[5], .save_g = p[6], .save_b = p[7], .cur = cur, .heads = s.kda.len(), .mtp_caches = .{ .lc = p[8 + 4 * nd], .ls = if (kv8) p[8 + 4 * nd] + capacity * c.latentRow() else 0, .ik = p[9 + 4 * nd], .ig = p[10 + 4 * nd], .pk = p[11 + 4 * nd], .pk_rows = pk_rows }, .mtp_pos_dev = p[12 + 4 * nd], .prompt_hidden = p[13 + 4 * nd], .kda_layers = nk, .caches = caches, .conv_c = 3 * n, .rec_layer = s.kda.len() * kda.dk * kda.dv * 4, .proj_layer = window_rows * kw, .proj_row = kw, .kv8 = kv8 };
+         if (paged) |q| {
+             st.table = p[14 + 4 * nd];
+             st.capacity = 0; // no rows until a stream's pages are mapped
+@@ -489,7 +503,8 @@ pub const State = struct {
+ 
+     /// A paged sequence's caches on the pages of `p` (the engine's own, made before its pool, placed when it is made).
+     pub fn place(st: *State, w: *const weights.Weights, p: Paged) void {
+-        const s = shapeOf(w);
++        var s = shapeOf(w);
++        s.kv8 = st.kv8;
+         for (st.caches, 0..) |*x, j| onPages(x, s, p, st.table, j);
+         onPages(&st.mtp_caches, s, p, st.table, st.caches.len);
+     }
+diff --git a/zig/tests/cuda/contract_glm_attn.zig b/zig/tests/cuda/contract_glm_attn.zig
+index b468b72e..08e8c4f0 100644
+--- a/zig/tests/cuda/contract_glm_attn.zig
++++ b/zig/tests/cuda/contract_glm_attn.zig
+@@ -13,6 +13,7 @@ const lw = pages.lw;
+ const heads = 32;
+ const chunk = glm.latent.chunk;
+ const scale: f64 = 1.0 / 16.0; // qk 256's 1 / sqrt: exact in fp32
++const zero_sentinel: u8 = 0x5a;
+ const soft_why = "online softmax over 512-key chunks, then the chunk merge: no input makes its sums exact in fp32";
+ 
+ /// A key's 512 products, then a chunk's 512 keys and the merge's chunks.
+@@ -20,11 +21,11 @@ fn attnDepth(s: c.Shape) usize {
+     return lw + chunk + s.k / chunk + 1;
+ }
+ 
+-pub const Form = struct { hb: u32, sparse: bool };
++pub const Form = struct { hb: u32, sparse: bool, fp8: bool = false };
+ 
+ /// rows x a row's outputs (heads x 512) x, dense, the page edge its rows straddle; sparse, a row's tokens.
+ pub fn spec(comptime f: Form) c.Spec {
+-    const name = std.fmt.comptimePrint("cuda glm tf_glm_chunks_{d} {s} on pages out of order, with tf_glm_merge", .{ f.hb, if (f.sparse) "sparse" else "dense" });
++    const name = std.fmt.comptimePrint("cuda glm tf_glm_chunks_{d}{s} {s} on pages out of order, with tf_glm_merge", .{ f.hb, if (f.fp8) "_fp8_paged" else "", if (f.sparse) "sparse" else "dense" });
+     const served: []const c.Shape = switch (f.hb) {
+         16 => if (f.sparse) &.{.{ .rows = 8, .n = heads * lw, .k = glm.sparse.width }} else &.{.{ .rows = 8, .n = heads * lw, .k = 2 * chunk }},
+         else => if (f.sparse) &.{.{ .rows = 64, .n = heads * lw, .k = 300 }} else &.{.{ .rows = 64, .n = heads * lw, .k = chunk }},
+@@ -48,8 +49,10 @@ pub const Chunks = struct {
+     at: usize = 0,
+     nch: usize = 0,
+     in: [4]u64 = @splat(0),
++    scales: u64 = 0,
+     pos: u64 = 0,
+     pt: u64 = 0,
++    page_bytes: usize = pages.page_bytes,
+     parts: [3]u64 = @splat(0),
+     out: u64 = 0,
+ 
+@@ -74,12 +77,31 @@ pub const Chunks = struct {
+ 
+     pub fn kernel(self: *Chunks) g.Kernel {
+         var declared = switch (self.form.hb) {
+-            16 => if (self.form.sparse) spec(.{ .hb = 16, .sparse = true }) else spec(.{ .hb = 16, .sparse = false }),
+-            else => if (self.form.sparse) spec(.{ .hb = 32, .sparse = true }) else spec(.{ .hb = 32, .sparse = false }),
++            16 => if (self.form.sparse)
++                if (self.form.fp8) spec(.{ .hb = 16, .sparse = true, .fp8 = true }) else spec(.{ .hb = 16, .sparse = true })
++            else if (self.form.fp8) spec(.{ .hb = 16, .sparse = false, .fp8 = true }) else spec(.{ .hb = 16, .sparse = false }),
++            else => if (self.form.sparse)
++                if (self.form.fp8) spec(.{ .hb = 32, .sparse = true, .fp8 = true }) else spec(.{ .hb = 32, .sparse = true })
++            else if (self.form.fp8) spec(.{ .hb = 32, .sparse = false, .fp8 = true }) else spec(.{ .hb = 32, .sparse = false }),
+         };
+-        if (self.wrong_table) declared.name = switch (self.form.hb) {
+-            16 => if (self.form.sparse) "control: GLM chunks16 sparse uses swapped page rows" else "control: GLM chunks16 dense uses a swapped table",
+-            else => if (self.form.sparse) "control: GLM chunks32 sparse uses swapped page rows" else "control: GLM chunks32 dense uses a swapped table",
++        if (self.wrong_table) declared.name = if (self.form.fp8) switch (self.form.hb) {
++            16 => if (self.form.sparse)
++                "control: GLM chunks16_fp8_paged sparse uses swapped page rows"
++            else
++                "control: GLM chunks16_fp8_paged dense uses a swapped table",
++            else => if (self.form.sparse)
++                "control: GLM chunks32_fp8_paged sparse uses swapped page rows"
++            else
++                "control: GLM chunks32_fp8_paged dense uses a swapped table",
++        } else switch (self.form.hb) {
++            16 => if (self.form.sparse)
++                "control: GLM chunks16 sparse uses swapped page rows"
++            else
++                "control: GLM chunks16 dense uses a swapped table",
++            else => if (self.form.sparse)
++                "control: GLM chunks32 sparse uses swapped page rows"
++            else
++                "control: GLM chunks32 dense uses a swapped table",
+         };
+         return .{ .spec = declared, .ctx = self, .vt = &vt, .control = if (self.wrong_table) .shapes else null };
+     }
+@@ -95,6 +117,14 @@ pub const Chunks = struct {
+         return if (self.form.sparse) self.keys[r * self.shape.k + i] else i;
+     }
+ 
++    fn zeroCountRow(self: *const Chunks) ?usize {
++        return if (self.form.fp8 and self.form.sparse) self.shape.rows - 1 else null;
++    }
++
++    fn activeRows(self: *const Chunks) usize {
++        return self.shape.rows - @intFromBool(self.zeroCountRow() != null);
++    }
++
+     /// Queries and rows in [-1, 1); dense from row k - rows / 2, across a page edge; sparse tokens under 4,096.
+     pub fn prepare(self: *Chunks, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+         if (shape.n != heads * lw or shape.rows == 0 or shape.k == 0) return false;
+@@ -113,48 +143,77 @@ pub const Chunks = struct {
+         for (self.cache) |*v| v.* = c.toBf16(rng.float(f32) * 2 - 1);
+         if (fill == .nonfinite) {
+             self.q[3] = c.toBf16(std.math.nan(f32));
+-            if (!self.form.sparse) self.cache[9] = c.toBf16(std.math.inf(f32));
++            if (!self.form.sparse and !self.form.fp8) self.cache[9] = c.toBf16(std.math.inf(f32));
+         }
+         if (self.form.sparse) {
+             self.keys = try a.alloc(u32, shape.rows * shape.k);
+             for (0..shape.rows) |r| for (0..shape.k) |i| {
+                 self.keys[r * shape.k + i] = @intCast((i * 4096 / shape.k + rng.uintLessThan(usize, 4096 / shape.k)) % 4096);
+             };
+-            if (fill == .nonfinite and shape.rows > 1) self.cache[self.keys[shape.k] * lw + 9] = c.toBf16(std.math.inf(f32));
++            if (fill == .nonfinite and shape.rows > 1 and !self.form.fp8) self.cache[self.keys[shape.k] * lw + 9] = c.toBf16(std.math.inf(f32));
+         }
+         const n_pages = (span + pages.rows_a_page - 1) / pages.rows_a_page;
+         self.ids = try pages.shuffled(a, rng, n_pages);
+-        const arena = try a.alloc(u8, (n_pages + 3) * pages.page_bytes);
++        const pool_bytes: usize = (pages.rows_a_page / 4) * pages.dk * 2;
++        const part_bytes: usize = if (self.form.fp8) pages.rows_a_page * (lw + 4) + pool_bytes else pages.part_bytes;
++        self.page_bytes = 2 * part_bytes;
++        const arena = try a.alloc(u8, (n_pages + 3) * self.page_bytes);
+         defer a.free(arena);
+         @memset(arena, 0);
++        const encoded = try a.alloc(u8, if (self.form.fp8) span * lw else 0);
++        defer a.free(encoded);
++        const scale_values = try a.alloc(f32, if (self.form.fp8) span else 0);
++        defer a.free(scale_values);
+         for (0..span) |t| {
+-            const at = pages.part_bytes + @as(usize, @intCast(self.ids[t / pages.rows_a_page])) * pages.page_bytes + (t % pages.rows_a_page) * lw * 2;
+-            @memcpy(arena[at..][0 .. lw * 2], std.mem.sliceAsBytes(self.cache[t * lw ..][0..lw]));
++            const physical = @as(usize, @intCast(self.ids[t / pages.rows_a_page])) * self.page_bytes;
++            if (self.form.fp8) {
++                const codes = encoded[t * lw ..][0..lw];
++                scale_values[t] = try glm.kv8_ref.pack(self.cache[t * lw ..][0..lw], codes);
++                const code_at = part_bytes + physical + (t % pages.rows_a_page) * lw;
++                @memcpy(arena[code_at..][0..lw], codes);
++                const scale_at = part_bytes + physical + pages.rows_a_page * lw + (t % pages.rows_a_page) * 4;
++                @memcpy(arena[scale_at..][0..4], std.mem.asBytes(&scale_values[t]));
++                for (codes, 0..) |code, d| self.cache[t * lw + d] = glm.kv8_ref.decoded(code, scale_values[t]);
++            } else {
++                const at = pages.part_bytes + physical + (t % pages.rows_a_page) * lw * 2;
++                @memcpy(arena[at..][0 .. lw * 2], std.mem.sliceAsBytes(self.cache[t * lw ..][0..lw]));
++            }
+         }
+-        const page_rows = pages.page_bytes / (lw * 2);
++        const page_rows = self.page_bytes / (lw * 2);
+         const tok = try a.alloc(i32, if (self.form.sparse) shape.rows * shape.k else 1);
+         defer a.free(tok);
+         const cnt = try a.alloc(i32, shape.rows);
+         defer a.free(cnt);
+         @memset(tok, 0);
+         @memset(cnt, @intCast(shape.k));
+-        if (self.form.sparse) for (tok, self.keys) |*v, t| { // as the token lists hold them: a token's row in the pages
+-            v.* = @intCast(@as(usize, @intCast(self.ids[t / pages.rows_a_page])) * page_rows + t % pages.rows_a_page);
++        if (self.zeroCountRow()) |row| cnt[row] = 0;
++        if (self.form.sparse) for (tok, self.keys) |*v, t| { // FP8-paged kernels consume logical positions; BF16 consumes physical rows.
++            v.* = if (self.form.fp8) @intCast(t) else @intCast(@as(usize, @intCast(self.ids[t / pages.rows_a_page])) * page_rows + t % pages.rows_a_page);
+         };
+-        if (self.wrong_table and self.form.sparse) for (tok) |*v| {
++        if (self.wrong_table and self.form.sparse and !self.form.fp8) for (tok) |*v| {
+             const row: usize = @intCast(v.*);
+             v.* = @intCast(((row / page_rows + 1) % (n_pages + 3)) * page_rows + row % page_rows);
+         };
+         const p: i32 = @intCast(self.at);
+         self.in[0] = try self.rig.input(std.mem.sliceAsBytes(self.q));
+-        self.in[1] = try self.rig.input(arena) + pages.part_bytes;
++        self.in[1] = try self.rig.input(arena) + part_bytes;
++        self.scales = if (self.form.fp8) self.in[1] + pages.rows_a_page * lw else 0;
+         self.in[2] = try self.rig.input(std.mem.sliceAsBytes(tok));
+         self.in[3] = try self.rig.input(std.mem.sliceAsBytes(cnt));
+         self.pos = try self.rig.input(std.mem.asBytes(&p));
+         self.pt = try pages.uploadTable(&self.rig, self.ids, self.wrong_table);
+         const n = self.nch * shape.rows * heads;
+         self.parts = .{ try self.rig.scratch(n * lw * 4), try self.rig.scratch(n * 4), try self.rig.scratch(n * 4) };
+-        self.out = try self.rig.output(shape.rows * heads * lw * 2);
++        const row_bytes = heads * lw * 2;
++        self.out = try self.rig.output(shape.rows * row_bytes);
++        if (self.zeroCountRow()) |row| {
++            const sentinel: cuda.DeviceBuffer = .{
++                .d = self.rig.gpu.d,
++                .ptr = self.out + row * row_bytes,
++                .len = row_bytes,
++            };
++            try sentinel.fill8(zero_sentinel, self.rig.s.handle);
++        }
+         return true;
+     }
+ 
+@@ -162,17 +221,25 @@ pub const Chunks = struct {
+         const rows: i64 = @intCast(self.shape.rows);
+         const w: i64 = if (self.form.sparse) @intCast(self.shape.k) else 0;
+         var a: cuda.Args = .{};
+-        inline for (.{ self.in[0], self.in[1], self.pos, self.in[2], self.in[3], self.parts[0], self.parts[1], self.parts[2], rows, @as(i64, heads), w, @as(f32, @floatCast(scale)), @as(c_int, @intFromBool(self.form.sparse)), self.pt, @as(i64, pages.page_bytes) }) |v| a.add(v);
++        a.add(self.in[0]);
++        a.add(self.in[1]);
++        if (self.form.fp8) a.add(self.scales);
++        inline for (.{ self.pos, self.in[2], self.in[3], self.parts[0], self.parts[1], self.parts[2], rows, @as(i64, heads), w, @as(f32, @floatCast(scale)), @as(c_int, @intFromBool(self.form.sparse)), self.pt, @as(i64, @intCast(self.page_bytes)) }) |v| a.add(v);
+         const shared = if (self.form.hb == 32) glm.glue.chunksSmem(32) else glm.glue.chunksSmem(16);
+         try cuda.launch.launch(self.f, .{ .grid = .{ .x = @intCast(self.shape.rows), .y = (heads + self.form.hb - 1) / self.form.hb, .z = @intCast(self.nch) }, .block = .{ .x = 256 }, .shared = shared }, self.rig.s, &a);
+         var m: cuda.Args = .{};
+         inline for (.{ self.parts[0], self.parts[1], self.parts[2], self.out, self.in[3], rows, @as(i64, heads), @as(c_int, @intCast(self.nch)), @as(c_int, @intFromBool(self.form.sparse)) }) |v| m.add(v);
+         try cuda.launch.launch(self.merge, .{ .grid = .{ .x = @intCast(self.shape.rows), .y = heads }, .block = .{ .x = 128 } }, self.rig.s, &m);
+         try self.rig.s.synchronize();
++        if (self.zeroCountRow()) |row| {
++            const row_bytes = heads * lw * 2;
++            for (try self.rig.bytes(self.out + row * row_bytes, row_bytes)) |byte|
++                if (byte != zero_sentinel) return error.ZeroCountRowChanged;
++        }
+     }
+ 
+     pub fn count(self: *Chunks) usize {
+-        return self.shape.rows * heads * lw;
++        return self.activeRows() * heads * lw;
+     }
+ 
+     /// Row r, head h: softmax(q . c scale) . c over its keys, dots and sums in `acc` (null: float64), into `o`.
+@@ -216,7 +283,7 @@ pub const Chunks = struct {
+         const a = self.rig.gpu.gpa;
+         a.free(self.tol);
+         self.tol = try a.alloc(f64, want.len);
+-        for (0..self.shape.rows) |r| for (0..heads) |h| {
++        for (0..self.activeRows()) |r| for (0..heads) |h| {
+             const at = (r * heads + h) * lw;
+             try self.attend(r, h, null, .sequential, want[at..][0..lw], self.tol[at..][0..lw]);
+         };
+@@ -228,7 +295,7 @@ pub const Chunks = struct {
+     }
+ 
+     pub fn simulate(self: *Chunks, acc: c.Accum, order: g.Order, out: []f64) !void {
+-        for (0..self.shape.rows) |r| for (0..heads) |h| {
++        for (0..self.activeRows()) |r| for (0..heads) |h| {
+             const at = (r * heads + h) * lw;
+             try self.attend(r, h, acc, order, out[at..][0..lw], null);
+             for (out[at..][0..lw]) |*v| v.* = c.fromBf16(c.toBf16(@floatCast(v.*)));
+diff --git a/zig/tests/cuda/contract_glm_controls.zig b/zig/tests/cuda/contract_glm_controls.zig
+index 83868a1f..3d08b8a8 100644
+--- a/zig/tests/cuda/contract_glm_controls.zig
++++ b/zig/tests/cuda/contract_glm_controls.zig
+@@ -7,6 +7,7 @@ const g = @import("core").contract.gates;
+ const pages = @import("contract_glm_pages.zig");
+ const index = @import("contract_glm_index.zig");
+ const attn = @import("contract_glm_attn.zig");
++const fp8_pages = @import("contract_glm_fp8_pages.zig");
+ const kv_host = @import("contract_glm_kv_host.zig");
+ 
+ pub const Controls = struct {
+@@ -15,6 +16,8 @@ pub const Controls = struct {
+     scores: index.Scores,
+     tokens: index.Tokens,
+     chunks: [4]attn.Chunks,
++    fp8_lat: fp8_pages.LatWrite,
++    fp8_chunks: [4]attn.Chunks,
+     ops: ?cuda.Module, // glm_ops: TF_GLM_KV_HOST's gather kernels and their controls (null: the page cases alone)
+     kvh: ?*kv_host.Set = null,
+     a: ?std.mem.Allocator = null,
+@@ -26,10 +29,14 @@ pub const Controls = struct {
+             .scores = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f.scores, .wrong_table = true },
+             .tokens = .{ .rig = .{ .gpu = gpu, .s = s }, .f = tokens, .wrong_table = true },
+             .chunks = undefined,
++            .fp8_lat = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f.lat_write_fp8_paged, .wrong_table = true },
++            .fp8_chunks = undefined,
+             .ops = ops,
+         };
+         for (&out.chunks, [_]u32{ 16, 16, 32, 32 }, [_]bool{ false, true, false, true }) |*x, hb, sparse|
+             x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = if (hb == 16) f.chunks_16 else f.chunks_32, .merge = f.merge, .form = .{ .hb = hb, .sparse = sparse }, .wrong_table = true };
++        for (&out.fp8_chunks, [_]u32{ 16, 16, 32, 32 }, [_]bool{ false, true, false, true }) |*x, hb, sparse|
++            x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = if (hb == 16) f.chunks_16_fp8_paged else f.chunks_32_fp8_paged, .merge = f.merge, .form = .{ .hb = hb, .sparse = sparse, .fp8 = true }, .wrong_table = true };
+         return out;
+     }
+ 
+@@ -39,6 +46,8 @@ pub const Controls = struct {
+         self.scores.deinit();
+         self.tokens.deinit();
+         for (&self.chunks) |*x| x.deinit();
++        self.fp8_lat.deinit();
++        for (&self.fp8_chunks) |*x| x.deinit();
+         if (self.kvh) |k| k.destroy(self.a.?);
+     }
+ 
+@@ -48,6 +57,8 @@ pub const Controls = struct {
+         try kernels.append(a, self.scores.kernel());
+         try kernels.append(a, self.tokens.kernel());
+         for (&self.chunks) |*x| try kernels.append(a, x.kernel());
++        try kernels.append(a, self.fp8_lat.kernel());
++        for (&self.fp8_chunks) |*x| try kernels.append(a, x.kernel());
+         const ops = self.ops orelse return;
+         self.kvh = try kv_host.Set.create(a, self.lat.rig.gpu, self.lat.rig.s, ops, kernels);
+         self.a = a;
+diff --git a/zig/tests/cuda/contract_glm_controls_host.zig b/zig/tests/cuda/contract_glm_controls_host.zig
+index 81b8a0c6..b68d970f 100644
+--- a/zig/tests/cuda/contract_glm_controls_host.zig
++++ b/zig/tests/cuda/contract_glm_controls_host.zig
+@@ -4,15 +4,64 @@ const cuda = @import("cuda");
+ const glm = @import("glm_cuda");
+ const check = @import("check.zig");
+ const Controls = @import("contract_glm_controls.zig").Controls;
++const after = @import("contract_after.zig");
+ const g = @import("core").contract.gates;
++const registry = @import("core").contract.registry;
+ const t = std.testing;
+ 
++const fp8_launches = [_]struct { symbol: []const u8, threads: u32, dynamic: u32, static: u32, bound: u32 }{
++    .{ .symbol = "tf_glm_lat_write_fp8_paged", .threads = 512, .dynamic = 0, .static = 64, .bound = 512 },
++    .{ .symbol = "tf_glm_chunks_16_fp8_paged", .threads = 256, .dynamic = glm.glue.chunksSmem(16), .static = 0, .bound = 256 },
++    .{ .symbol = "tf_glm_chunks_32_fp8_paged", .threads = 256, .dynamic = glm.glue.chunksSmem(32), .static = 0, .bound = 256 },
++};
++
++fn fp8Inventory(records: []const registry.CudaRecord) !void {
++    for (fp8_launches) |want| {
++        const r = for (records) |record| {
++            if (std.mem.eql(u8, want.symbol, record.launch.symbol)) break record;
++        } else return error.MissingFp8PagedLaunch;
++        if (!std.mem.eql(u8, r.launch.image, "glm_glue") or r.launch.threads != want.threads or
++            r.launch.dynamic != want.dynamic or r.launch.opt_in != (want.dynamic > 48 * 1024))
++            return error.BadFp8PagedLaunch;
++        for (r.usage) |usage| {
++            if (usage.regs == 0 or usage.static != want.static or usage.bound != want.bound)
++                return error.BadFp8PagedUsage;
++        }
++        if (!r.later_pending) return error.BadFp8PagedUsage;
++    }
++}
++
++test "GLM page contract: paged FP8 launches carry measured 13.0 usage and pending later compilers" {
++    try fp8Inventory(&registry.all_cuda);
++}
++
++test "GLM page contract: missing and wrong paged FP8 launch controls are rejected" {
++    var records: [fp8_launches.len]registry.CudaRecord = undefined;
++    for (fp8_launches, &records) |want, *out| out.* = for (registry.all_cuda) |record| {
++        if (std.mem.eql(u8, want.symbol, record.launch.symbol)) break record;
++    } else return error.MissingFp8PagedLaunch;
++    for (0..records.len) |missing| {
++        var incomplete: std.ArrayList(registry.CudaRecord) = .empty;
++        defer incomplete.deinit(t.allocator);
++        for (records, 0..) |record, i| if (i != missing) try incomplete.append(t.allocator, record);
++        try t.expectError(error.MissingFp8PagedLaunch, fp8Inventory(incomplete.items));
++    }
++    var wrong = records;
++    wrong[1].launch.dynamic -= 16;
++    try t.expectError(error.BadFp8PagedLaunch, fp8Inventory(&wrong));
++    wrong = records;
++    wrong[0].usage[0].regs = 0;
++    try t.expectError(error.BadFp8PagedUsage, fp8Inventory(&wrong));
++}
++
+ fn validate(kernels: []const g.Kernel) !void {
+-    if (kernels.len != 8) return error.MissingPageControl;
+-    for (kernels) |k| {
++    if (kernels.len != 13) return error.MissingPageControl;
++    for (kernels, 0..) |k, i| {
+         if (k.control != .shapes or !std.mem.startsWith(u8, k.spec.name, "control:"))
+             return error.MissingPageControl;
+         if (k.spec.served.len == 0) return error.MissingPageShape;
++        for (kernels[0..i]) |prior| if (std.mem.eql(u8, prior.spec.name, k.spec.name))
++            return error.DuplicatePageControlName;
+     }
+ }
+ 
+@@ -31,9 +80,11 @@ fn registered(fault: bool) !void {
+     defer kernels.deinit(t.allocator);
+     try controls.append(t.allocator, &kernels);
+     try validate(kernels.items);
++    after.keep(&kernels, &.{"_fp8_paged"});
++    if (kernels.items.len != 5) return error.MissingFocusedFp8PageControl;
+ }
+ 
+-test "GLM page contract: all eight paged numerical cases have a swapped-table or physical-row control" {
++test "GLM page contract: all thirteen BF16 and FP8 paged numerical cases have a planted address control" {
+     try registered(false);
+ }
+ 
+diff --git a/zig/tests/cuda/contract_glm_fp8_group.zig b/zig/tests/cuda/contract_glm_fp8_group.zig
+new file mode 100644
+index 00000000..e4f1845c
+--- /dev/null
++++ b/zig/tests/cuda/contract_glm_fp8_group.zig
+@@ -0,0 +1,46 @@
++//! The five paged-FP8 GLM contract cases and their storage.
++const std = @import("std");
++const cuda = @import("cuda");
++const glm = @import("glm_cuda");
++const check = @import("check.zig");
++const attn = @import("contract_glm_attn.zig");
++const pages = @import("contract_glm_fp8_pages.zig");
++const g = @import("core").contract.gates;
++
++pub const Group = struct {
++    a: std.mem.Allocator,
++    lat: pages.LatWrite,
++    chunks: [4]attn.Chunks,
++
++    pub fn create(
++        a: std.mem.Allocator,
++        gpu: check.Gpu,
++        s: cuda.Stream,
++        f: glm.glue.Kernels,
++        kernels: *std.ArrayList(g.Kernel),
++    ) !*Group {
++        const self = try a.create(Group);
++        self.* = .{
++            .a = a,
++            .lat = .{ .rig = .{ .gpu = gpu, .s = s }, .f = f.lat_write_fp8_paged },
++            .chunks = undefined,
++        };
++        for (&self.chunks, [_]u32{ 16, 16, 32, 32 }, [_]bool{ false, true, false, true }) |*x, hb, sparse|
++            x.* = .{
++                .rig = .{ .gpu = gpu, .s = s },
++                .f = if (hb == 16) f.chunks_16_fp8_paged else f.chunks_32_fp8_paged,
++                .merge = f.merge,
++                .form = .{ .hb = hb, .sparse = sparse, .fp8 = true },
++            };
++        errdefer self.destroy();
++        try kernels.append(a, self.lat.kernel());
++        for (&self.chunks) |*x| try kernels.append(a, x.kernel());
++        return self;
++    }
++
++    pub fn destroy(self: *Group) void {
++        self.lat.deinit();
++        for (&self.chunks) |*x| x.deinit();
++        self.a.destroy(self);
++    }
++};
+diff --git a/zig/tests/cuda/contract_glm_fp8_pages.zig b/zig/tests/cuda/contract_glm_fp8_pages.zig
+new file mode 100644
+index 00000000..9f737cdf
+--- /dev/null
++++ b/zig/tests/cuda/contract_glm_fp8_pages.zig
+@@ -0,0 +1,160 @@
++//! GLM paged E4M3 writer under the CUDA contract: codes and scales follow one shuffled logical table.
++const std = @import("std");
++const cuda = @import("cuda");
++const core = @import("core");
++const glm = @import("glm_cuda");
++const rig_ = @import("contract_rig.zig");
++const pages = @import("contract_glm_pages.zig");
++
++const c = core.contract.spec;
++const g = core.contract.gates;
++const lw = pages.lw;
++const row_bytes = lw + 4;
++const pool_bytes = (pages.rows_a_page / 4) * pages.dk * 2;
++pub const part_bytes = pages.rows_a_page * row_bytes + pool_bytes;
++pub const page_bytes = 2 * part_bytes;
++
++fn noSums(_: c.Shape) usize {
++    return 0;
++}
++
++pub const spec: c.Spec = .{
++    .name = "cuda glm tf_glm_lat_write_fp8_paged codes and scales on pages out of order",
++    .accum = .none,
++    .depth = noSums,
++    .out = .raw,
++    .nan = .{ .stated = "finite rows match the E4M3 CPU codec exactly; a non-finite row still writes a positive non-NaN scale and stays within its page" },
++    .served = &.{ .{ .rows = 8, .n = lw, .k = 1 }, .{ .rows = 513, .n = lw, .k = 1 } },
++};
++
++fn copy(r: *rig_.Rig, dst: u64, src: u64, len: usize) !void {
++    try (cuda.DeviceBuffer{ .d = r.gpu.d, .ptr = dst, .len = len }).copyFrom(0, src, len, r.s.handle);
++}
++
++pub const LatWrite = struct {
++    rig: rig_.Rig,
++    f: cuda.Function,
++    wrong_table: bool = false,
++    shape: c.Shape = undefined,
++    lat: []u16 = &.{},
++    ids: []i32 = &.{},
++    expected: []u8 = &.{},
++    finite: []bool = &.{},
++    at: usize = 0,
++    input: u64 = 0,
++    pos: u64 = 0,
++    pt: u64 = 0,
++    arena: u64 = 0,
++    out: u64 = 0,
++
++    pub fn deinit(self: *LatWrite) void {
++        self.free();
++        self.rig.deinit();
++    }
++
++    fn free(self: *LatWrite) void {
++        const a = self.rig.gpu.gpa;
++        a.free(self.lat);
++        a.free(self.ids);
++        a.free(self.expected);
++        a.free(self.finite);
++        self.lat = &.{};
++        self.ids = &.{};
++        self.expected = &.{};
++        self.finite = &.{};
++    }
++
++    pub fn kernel(self: *LatWrite) g.Kernel {
++        var declared = spec;
++        if (self.wrong_table)
++            declared.name = "control: GLM tf_glm_lat_write_fp8_paged uses a swapped logical table";
++        return .{ .spec = declared, .ctx = self, .vt = &vt, .control = if (self.wrong_table) .shapes else null };
++    }
++
++    const vt = g.hooks(LatWrite);
++
++    pub fn prepare(self: *LatWrite, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
++        if (shape.n != lw or shape.rows == 0) return false;
++        self.free();
++        self.rig.reset();
++        self.shape = shape;
++        const a = self.rig.gpu.gpa;
++        var prng = std.Random.DefaultPrng.init(seed);
++        const rng = prng.random();
++        self.at = if (shape.rows <= 64) pages.rows_a_page - shape.rows / 2 else 300;
++        self.lat = try a.alloc(u16, shape.rows * lw);
++        for (self.lat) |*v| v.* = c.toBf16(rng.float(f32) * 4 - 2);
++        @memset(self.lat[0..lw], 0); // zero row: scale is exactly one.
++        if (shape.rows > 1) @memset(self.lat[lw .. 2 * lw], 1); // BF16 subnormal row: finite scale floor.
++        if (shape.rows > 2) {
++            self.lat[2 * lw] = c.toBf16(448);
++            self.lat[2 * lw + 1] = c.toBf16(-448);
++            self.lat[2 * lw + 2] = c.toBf16(1.0625); // round-even fixture.
++        }
++        if (fill == .nonfinite and shape.rows > 3) self.lat[3 * lw + 7] = c.toBf16(std.math.inf(f32));
++        self.expected = try a.alloc(u8, shape.rows * row_bytes);
++        @memset(self.expected, 0);
++        self.finite = try a.alloc(bool, shape.rows);
++        for (0..shape.rows) |row| {
++            const codes = self.expected[row * row_bytes ..][0..lw];
++            if (glm.kv8_ref.pack(self.lat[row * lw ..][0..lw], codes)) |scale| {
++                self.finite[row] = true;
++                @memcpy(self.expected[row * row_bytes + lw ..][0..4], std.mem.asBytes(&scale));
++            } else |err| switch (err) {
++                error.NonFiniteRow => self.finite[row] = false,
++                else => return err,
++            }
++        }
++        const n_pages = (self.at + shape.rows + pages.rows_a_page - 1) / pages.rows_a_page;
++        self.ids = try pages.shuffled(a, rng, n_pages);
++        const p: i32 = @intCast(self.at);
++        self.input = try self.rig.input(std.mem.sliceAsBytes(self.lat));
++        self.pos = try self.rig.input(std.mem.asBytes(&p));
++        self.pt = try pages.uploadTable(&self.rig, self.ids, self.wrong_table);
++        self.arena = try self.rig.scratch((n_pages + 3) * page_bytes);
++        self.out = try self.rig.output(shape.rows * row_bytes);
++        return true;
++    }
++
++    pub fn run(self: *LatWrite) !void {
++        const cache = self.arena + part_bytes;
++        const scales = cache + pages.rows_a_page * lw;
++        var args: cuda.Args = .{};
++        inline for (.{ self.input, @as(i64, lw), cache, scales, self.pos, self.pt, @as(i64, page_bytes) }) |v| args.add(v);
++        try cuda.launch.launch(self.f, .{ .grid = .{ .x = @intCast(self.shape.rows) }, .block = .{ .x = 512 } }, self.rig.s, &args);
++        for (0..self.shape.rows) |r| {
++            const logical = self.at + r;
++            const physical: u64 = @intCast(self.ids[logical / pages.rows_a_page]);
++            const row: u64 = @intCast(logical % pages.rows_a_page);
++            const page = physical * page_bytes;
++            try copy(&self.rig, self.out + r * row_bytes, cache + page + row * lw, lw);
++            try copy(&self.rig, self.out + r * row_bytes + lw, scales + page + row * 4, 4);
++        }
++        try self.rig.s.synchronize();
++    }
++
++    pub fn count(self: *LatWrite) usize {
++        return self.shape.rows * row_bytes;
++    }
++
++    pub fn reference(_: *LatWrite, want: []f64, mag: []f64) !void {
++        @memset(want, 0);
++        @memset(mag, 0);
++    }
++
++    pub fn check(self: *LatWrite, _: c.Gate) !?[]const u8 {
++        const got = try self.rig.outputBytes();
++        for (0..self.shape.rows) |row| {
++            const actual = got[row * row_bytes ..][0..row_bytes];
++            if (self.finite[row]) {
++                if (!std.mem.eql(u8, actual, self.expected[row * row_bytes ..][0..row_bytes]))
++                    return "finite row codes or scale differ from the E4M3 reference";
++            } else {
++                const bits = std.mem.readInt(u32, actual[lw..][0..4], .little);
++                const scale: f32 = @bitCast(bits);
++                if (std.math.isNan(scale) or scale <= 0) return "non-finite row wrote an invalid scale";
++            }
++        }
++        return null;
++    }
++};
+diff --git a/zig/tests/cuda/contract_tests.zig b/zig/tests/cuda/contract_tests.zig
+index 1e29f160..7a61f38e 100644
+--- a/zig/tests/cuda/contract_tests.zig
++++ b/zig/tests/cuda/contract_tests.zig
+@@ -65,7 +65,6 @@ const ink = @import("inkling2");
+ const contract = core.contract;
+ const g = contract.gates;
+ const kk = cuda.kernels;
+-
+ const images = struct {
+     pub const controls align(16) = @embedFile("fatbin_contract_controls").*;
+ };
+@@ -544,6 +543,8 @@ fn registered(gpu: check.Gpu, opt: @import("contract_shard.zig").Options, t0: *i
+         x.* = .{ .rig = .{ .gpu = gpu, .s = s }, .f = if (hb == 16) glm_fns.chunks_16 else glm_fns.chunks_32, .merge = glm_fns.merge, .form = .{ .hb = hb, .sparse = sparse } };
+     defer for (&glm_chunks) |*x| x.deinit();
+     for (&glm_chunks) |*x| try kernels.append(a, x.kernel());
++    const glm_fp8 = try @import("contract_glm_fp8_group.zig").Group.create(a, gpu, s, glm_fns, &kernels);
++    defer glm_fp8.destroy();
+     var glm_controls = @import("contract_glm_controls.zig").Controls.init(gpu, s, glm_fns, glm_tokens.f, glm_ops);
+     defer glm_controls.deinit();
+     try glm_controls.append(a, &kernels);
+diff --git a/zig/tests/cuda/glm_ref_fp8.zig b/zig/tests/cuda/glm_ref_fp8.zig
+index afd982ce..1d171101 100644
+--- a/zig/tests/cuda/glm_ref_fp8.zig
++++ b/zig/tests/cuda/glm_ref_fp8.zig
+@@ -90,5 +90,6 @@ pub fn run(r: *Rig, set: glm.glue.Set) !void {
+         try latent.sparseAttention(set, r.s, dq, bf_cache, .{}, dt, dc, 3, try partials(r, 1, rows), sparse_bf, rows, heads, lw, 0.125);
+         try check.sameBytes("GLM FP8 sparse reader and count-zero preservation", try r.back(sparse_fp, rows * heads * lw * 2), try r.back(sparse_bf, rows * heads * lw * 2));
+     }
++    try @import("glm_ref_fp8_pages.zig").run(r, set);
+     check.pass("GLM FP8 synthetic format, masking, row/chunk identity and reconstructed BF16/FP64 attention", .{});
+ }
+diff --git a/zig/tests/cuda/glm_ref_fp8_pages.zig b/zig/tests/cuda/glm_ref_fp8_pages.zig
+new file mode 100644
+index 00000000..70977619
+--- /dev/null
++++ b/zig/tests/cuda/glm_ref_fp8_pages.zig
+@@ -0,0 +1,78 @@
++//! Paged E4M3 cache writes and attention equal contiguous E4M3 through shuffled pages across row 512.
++const std = @import("std");
++const glm = @import("glm_cuda");
++const check = @import("check.zig");
++const Rig = @import("quant_ref_tests.zig").RigT;
++const latent = glm.latent;
++const lw = 512;
++const heads = 32;
++
++fn position(r: *Rig, value: usize) !u64 {
++    const v: i32 = @intCast(value);
++    return r.dev(std.mem.asBytes(&v));
++}
++
++fn partials(r: *Rig, chunks: usize, rows: usize) !latent.Partials {
++    return .{ .po = try r.zeros(chunks * rows * heads * lw * 4), .pm = try r.zeros(chunks * rows * heads * 4), .pl = try r.zeros(chunks * rows * heads * 4) };
++}
++
++pub fn run(r: *Rig, set: glm.glue.Set) !void {
++    const keys = 513;
++    const capacity = 1024;
++    const stride = lw + 8;
++    const x = try r.bfs(keys * stride, 1.0);
++    @memset(x[0..lw], 0);
++    const input = try r.dev(std.mem.sliceAsBytes(x));
++    const contiguous = try r.zeros(try latent.cacheBytes(capacity, lw, true));
++    const contiguous_scales = contiguous + capacity * lw;
++    const part_bytes = 512 * (lw + 4) + 128 * 128 * 2;
++    const page_bytes = 2 * part_bytes;
++    const arena = try r.zeros(3 * page_bytes);
++    const paged = arena + part_bytes;
++    const paged_scales = paged + 512 * lw;
++    const ids = [_]i32{ 2, 0 };
++    const table: latent.Table = .{ .pt = try r.dev(std.mem.asBytes(&ids)), .ps = page_bytes, .logical = true };
++    const at = try position(r, 0);
++    try latent.latentWriteFormat(set, r.s, input, stride, contiguous, contiguous_scales, .{}, at, keys, lw);
++    try latent.latentWriteFormat(set, r.s, input, stride, paged, paged_scales, table, at, keys, lw);
++    const codes = try r.back(contiguous, keys * lw);
++    const scales = try r.back(contiguous_scales, keys * 4);
++    for (ids, 0..) |physical, logical| {
++        const first = logical * 512;
++        const rows = @min(512, keys - first);
++        const offset: u64 = @as(u64, @intCast(physical)) * page_bytes;
++        try check.sameBytes("GLM paged FP8 codes equal contiguous", try r.back(paged + offset, rows * lw), codes[first * lw ..][0 .. rows * lw]);
++        try check.sameBytes("GLM paged FP8 scales equal contiguous", try r.back(paged_scales + offset, rows * 4), scales[first * 4 ..][0 .. rows * 4]);
++    }
++    const untouched = try r.back(arena + page_bytes, page_bytes);
++    for (untouched) |byte| if (byte != 0xff) return error.Fp8WriteTouchedUnmappedPage;
++
++    for ([_]usize{ 3, 64 }) |rows| {
++        const hb: usize = if (rows < 64) 16 else 32;
++        const q = try r.dev(std.mem.sliceAsBytes(try r.bfs(rows * heads * lw, 1.0)));
++        const nch = latent.chunksFor(keys);
++        const output_bytes = rows * heads * lw * 2;
++        const fp_out = try r.zeros(output_bytes);
++        const page_out = try r.zeros(output_bytes);
++        const pos = try position(r, keys - rows);
++        try latent.attentionFormat(set, r.s, q, contiguous, contiguous_scales, .{}, pos, try partials(r, nch, rows), fp_out, try r.zeros(4), rows, heads, lw, nch, 0.125, hb);
++        try latent.attentionFormat(set, r.s, q, paged, paged_scales, table, pos, try partials(r, nch, rows), page_out, try r.zeros(4), rows, heads, lw, nch, 0.125, hb);
++        try check.sameBytes("GLM paged FP8 dense equals contiguous at both head widths", try r.back(page_out, output_bytes), try r.back(fp_out, output_bytes));
++
++        const width = 7;
++        const tokens = try r.a.alloc(i32, rows * width);
++        const counts = try r.a.alloc(i32, rows);
++        for (0..rows) |row| {
++            @memcpy(tokens[row * width ..][0..width], &[_]i32{ 512, 0, 511, 42, 500, 13, 222 });
++            counts[row] = if (row == 1) 0 else width;
++        }
++        const dt = try r.dev(std.mem.sliceAsBytes(tokens));
++        const dc = try r.dev(std.mem.sliceAsBytes(counts));
++        const sparse_fp = try r.zeros(output_bytes);
++        const sparse_page = try r.zeros(output_bytes);
++        try latent.sparseAttentionFormat(set, r.s, q, contiguous, contiguous_scales, .{}, dt, dc, width, try partials(r, 1, rows), sparse_fp, rows, heads, lw, 0.125);
++        try latent.sparseAttentionFormat(set, r.s, q, paged, paged_scales, table, dt, dc, width, try partials(r, 1, rows), sparse_page, rows, heads, lw, 0.125);
++        try check.sameBytes("GLM paged FP8 sparse equals contiguous at both head widths", try r.back(sparse_page, output_bytes), try r.back(sparse_fp, output_bytes));
++    }
++    check.pass("GLM paged FP8 shuffled pages: codes/scales and dense/sparse 16/32-head attention equal contiguous", .{});
++}

@@ -1,5 +1,7 @@
-# TensorFold runtime image
+# TensorFold 1.3.8 runtime image
 
-The four-Spark launcher builds this Dockerfile from the recipe root. It fetches TensorFold at `81de26f649677aa72ae0034d4af6e010cd947038`, applies the 21 patches in filename order and compiles for GB10 (`sm_121`). The Dockerfile is shared with the original GLM recipe. Its introductory comments describe that recipe's EXL3 deployment.
+`./start.sh` builds this Dockerfile on Spark One when an image matching the recipe's build inputs is missing. BuildKit pulls the pinned public NVIDIA CUDA 13.3.1 builder and runtime manifests, checks the Zig 0.17.0 archive hash, and checks out TensorFold v1.3.8 at `fb00ac31e4823c7370006a51f60b2727c997a205`. The build compiles the native server and xgrammar for ARM64 GB10 (`sm_121`). It includes the pinned JPEG and WebP decoders, RDMA libraries, and NCCL 2.30.7 or newer.
 
-The validated build inputs produce the local image tag `tensorfold-glm53-aakaash-tfq3:4f9152a4a92c`. The launcher can reuse this image or distribute it to workers during startup. The image contains the engine. The model and drafter are mounted separately from each Spark's Hugging Face cache. [Setup and launch](../README.md)
+The build applies the two patches in `patches/engine/` in filename order. The FP8 paged KV port applies first, followed by the grouped and sliced TFQ3 prefill changes. The Dockerfile pins the source and dependencies and records the exact build inputs in `/opt/tensorfold/BUILD-INFO`.
+
+The launcher derives the default local image tag from the source, Dockerfile, ordered patches and build options. It sends that image to any worker with a missing or different copy and checks the content on all four Sparks. Model and drafter snapshots are mounted read-only from each Spark's Hugging Face cache. [Setup and launch](../README.md)

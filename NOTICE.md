@@ -6,7 +6,7 @@ This recipe is derived from *GLM-5.3-Flash EXL3 on 2x DGX Spark with TensorFold'
 
 ## TensorFold
 
-The engine patches contain portions of TensorFold. The build fetches its pinned source, applies the patches, and includes TensorFold’s license, notice, earlier MIT notice and third-party notices in the runtime image. [TensorFold source and notices](https://github.com/ashhart/TensorFold/tree/81de26f649677aa72ae0034d4af6e010cd947038)
+The engine patches contain portions of TensorFold. The build fetches its pinned source, applies the patches, and includes TensorFold’s license, notice, earlier MIT notice and third-party notices in the runtime image. [TensorFold source and notices](https://github.com/ashhart/TensorFold/tree/fb00ac31e4823c7370006a51f60b2727c997a205)
 
     TensorFold
     Copyright 2026 TensorFold contributors
@@ -69,6 +69,6 @@ The bundled template is adapted from Z.ai’s GLM-5.3-Flash chat template. Mia�
 
 ## Other third-party work
 
-The launcher and grammar-cleanup patch inherit work from Mia’s AI Lab’s four-Spark DeepSeek recipe, under Apache-2.0. The full credits identify the contributors. The inherited EXL3 support implements the format developed by Turboderp, copyright (c) 2025 Turboderp, whose ExLlamaV3 implementation is MIT-licensed. TensorFold’s RoCE implementation acknowledges the RoCEnante protocol, copyright 2026 Luke Alonso and the b12x contributors, under Apache-2.0. [Recipe credits](CREDITS.md) · [TensorFold third-party notices](https://github.com/ashhart/TensorFold/blob/81de26f649677aa72ae0034d4af6e010cd947038/THIRD_PARTY_NOTICES.md)
+The launcher inherits work from Mia’s AI Lab’s four-Spark DeepSeek recipe, under Apache-2.0. The full credits identify the contributors. The inherited EXL3 support implements the format developed by Turboderp, copyright (c) 2025 Turboderp, whose ExLlamaV3 implementation is MIT-licensed. TensorFold’s RoCE implementation acknowledges the RoCEnante protocol, copyright 2026 Luke Alonso and the b12x contributors, under Apache-2.0. [Recipe credits](CREDITS.md) · [TensorFold third-party notices](https://github.com/ashhart/TensorFold/blob/fb00ac31e4823c7370006a51f60b2727c997a205/THIRD_PARTY_NOTICES.md)
 
 The NVIDIA container images, CUDA, Zig, xgrammar, DLPack, libjpeg-turbo, libwebp and optional FFmpeg build have their own license terms. The Dockerfile preserves the relevant TensorFold, grammar and codec notices in the built image. Model and drafter weights are obtained separately under their respective terms. [Dockerfile](docker/Dockerfile) · [Checkpoint and drafter credits](CREDITS.md#model-and-drafter)

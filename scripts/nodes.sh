@@ -24,7 +24,7 @@ public_ranks() {
     while read -r name id; do
       [[ "$name" == "$CONTAINER_NAME" ]] || continue
       label=$(rank_docker "$rank" inspect --format '{{index .Config.Labels "tf.recipe"}}' "$id") || fail E_DOCKER "Cannot identify $name on rank $rank."
-      [[ "$label" == glm53-aakaash-tfq3-public ]] || fail E_OWNER "$name on rank $rank belongs to a different service."
+      [[ "$label" == glm53-aakaash-tfq3-v138 ]] || fail E_OWNER "$name on rank $rank belongs to a different service."
       state=$(rank_docker "$rank" inspect --format '{{.State.Running}}' "$id") || fail E_DOCKER "Cannot inspect $name on rank $rank."
       PUBLIC_IDS[rank]=$id
       PUBLIC_RUNNING[rank]=$state

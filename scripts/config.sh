@@ -19,9 +19,9 @@ if [[ -f "$REPO_ROOT/.env" ]]; then
 fi
 unset _cfg_key _cfg_line _cfg_value
 
-# These inputs reproduce the qualified image label on Linux aarch64.
+# Source and image pins for the qualified Linux aarch64 runtime.
 TF_REPO="${TF_REPO:-https://github.com/ashhart/TensorFold.git}"
-TF_REF="${TF_REF:-81de26f649677aa72ae0034d4af6e010cd947038}"
+TF_REF="${TF_REF:-fb00ac31e4823c7370006a51f60b2727c997a205}"
 ZIG_VERSION="${ZIG_VERSION:-0.17.0}"
 ZIG_SHA256="${ZIG_SHA256:-9e8d11661d4ae3bd57702a3832781e23ad151dde5798e16a5ccd503f65234ff8}"
 SM="${SM:-121}"
@@ -32,7 +32,7 @@ WITH_VIDEO="${WITH_VIDEO:-0}"
 IMAGE_REPO="${IMAGE_REPO:-tensorfold-glm53-aakaash-tfq3}"
 DOCKER_BUILD_FLAGS="${DOCKER_BUILD_FLAGS:-}"
 TF_BIN="${TF_BIN:-/usr/local/bin/tensorfold-native}"
-CONTAINER_NAME="${CONTAINER_NAME:-glm53-flash-aakaash-tfq3-public-tp4}"
+CONTAINER_NAME="${CONTAINER_NAME:-glm53-flash-aakaash-tfq3-tp4-v138}"
 CONTAINER_USER="${CONTAINER_USER-$(id -u):$(id -g)}"
 
 # The generated management addresses and interface names are resolved only when starting or stopping the ring.
@@ -51,7 +51,7 @@ NCCL_PORT="${NCCL_PORT:-29583}"
 PORT=8888
 HOST="${HOST:-0.0.0.0}"
 SERVED_NAME=GLM-5.3-Flash-Uncensored-Aakaash-TFQ3
-PREFILL_REDUCE=ring
+PREFILL_REDUCE="${PREFILL_REDUCE:-ring}"
 RING_NCCL_ALGO=Ring
 ROCE_RING=off
 ROCE_MAX_KB=4096
@@ -72,7 +72,7 @@ CONTAINER_MODEL_DIR="/hf-cache/$MODEL_CACHE_SUFFIX"
 CONTAINER_DFLASH2_DIR="/hf-cache/$DRAFT_CACHE_SUFFIX"
 # Optional shared setting for workers whose hub has the same absolute mount path.
 RING_WORKER_HF_HUB_CACHE="${RING_WORKER_HF_HUB_CACHE:-}"
-CACHE_DIR="${CACHE_DIR:-$HOME/.cache/glm53-flash-tfq3-public/zig-home}"
+CACHE_DIR="${CACHE_DIR:-$REPO_ROOT/.state/zig-home}"
 STATE_DIR="${STATE_DIR:-$REPO_ROOT/.state}"
 LOG_DIR="${LOG_DIR:-$REPO_ROOT/logs}"
 LOG_KEEP="${LOG_KEEP:-10}"
@@ -82,7 +82,7 @@ DRAFTER="${DRAFTER:-dflash2}"
 DRAFTER_BITS="${DRAFTER_BITS:-4}"
 MTP_DRAFTS="${MTP_DRAFTS:-}"
 MTP_CONFIDENCE="${MTP_CONFIDENCE:-}"
-PARALLEL="${PARALLEL:-8}"
+PARALLEL="${PARALLEL:-16}"
 PREFILL_SHARE="${PREFILL_SHARE:-0.68}"
 PREFILL_BUDGET="${PREFILL_BUDGET:-}"
 CONTEXT="${CONTEXT:-1048576}"
@@ -99,7 +99,7 @@ HOST_CACHE_GIB="${HOST_CACHE_GIB:-0}"
 LEARN_GIB="${LEARN_GIB:-0}"
 LEARN_MIN_FREE_GIB="${LEARN_MIN_FREE_GIB:-15}"
 KV_SHARD="${KV_SHARD:-0}"
-L2PF="${L2PF:-0}"
+L2PF="${L2PF:-auto}"
 VISION="${VISION:-1}"
 VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-50}"
 CHAT_TEMPLATE="${CHAT_TEMPLATE:-auto}"
@@ -123,4 +123,7 @@ WAIT_TIMEOUT="${WAIT_TIMEOUT:-2400}"
 SMOKE_TIMEOUT="${SMOKE_TIMEOUT:-180}"
 STOP_TIMEOUT="${STOP_TIMEOUT:-45}"
 MIN_AVAIL_GIB="${MIN_AVAIL_GIB:-100}"
-IMAGE_FREE_GIB="${IMAGE_FREE_GIB:-40}"
+
+# Settings measured with the 1.3.8 runtime on this ring.
+export TF_GLM_EXPERT_FORM="${TF_GLM_EXPERT_FORM:-classic}"
+export TF_GLM_SHARED_EXPERT="${TF_GLM_SHARED_EXPERT:-0}"
